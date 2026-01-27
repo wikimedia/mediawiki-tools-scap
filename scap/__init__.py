@@ -66,5 +66,6 @@ from scap.test import TestBackport, TestProgress
 from scap.train import Train
 from scap.updateinterwikicache import UpdateInterwikiCache
 from scap.updatewikiversions import UpdateWikiversions
+from scap.security_deploy import DeploySecurityPatch
 
 assert sys.version_info > (3,)
