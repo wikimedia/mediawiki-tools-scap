@@ -33,13 +33,16 @@ def init_git_repo(repo_path):
     )
 
 
-def create_sample_patch(with_ticket=True, subject_prefix="", files=None):
+def create_sample_patch(
+    with_ticket=True, subject="Subject: [PATCH] Fix issue", files=None
+):
     """Refactored to allow multiple files easily."""
     ticket = "Bug: T12345\n" if with_ticket else ""
     files = files or ["includes/Example.php"]
 
     diffs = []
     for f in files:
+        # Black wants the f-string on its own line and the closing paren/strip separated
         diff_content = textwrap.dedent(
             f"""
             diff --git a/{f} b/{f}
@@ -55,7 +58,7 @@ def create_sample_patch(with_ticket=True, subject_prefix="", files=None):
     header = textwrap.dedent(
         f"""
         From 1234567890abcdef1234567890abcdef12345678 Mon Sep 17 00:00:00 2001
-        Subject: [PATCH] {subject_prefix}Fix issue
+        {subject}
 
         {ticket}
         """
@@ -126,6 +129,45 @@ class TestDeploySecurityPatchCommand:
         patch_file = tmp_path / "test.patch"
         patch_file.write_text(create_sample_patch(with_ticket=True))
         return str(patch_file)
+
+    def test_subject_line(self, tmp_path):
+        """Test that fix_subject_line properly adds SECURITY: prefix"""
+        test_cases = [
+            # (input_subject, expected_subject_after_fix)
+            (
+                "Subject: [PATCH] Security issue",
+                "Subject: [PATCH] SECURITY: Security issue",
+            ),
+            (
+                "Subject: [PATCH] Fix login bug",
+                "Subject: [PATCH] SECURITY: Fix login bug",
+            ),
+            (
+                "Subject: [PATCH] [SECURITY] Fix bug",
+                "Subject: [PATCH] SECURITY: Fix bug",
+            ),
+            (
+                "Subject: [PATCH] SECURITY: Already correct",
+                "Subject: [PATCH] SECURITY: Already correct",
+            ),
+        ]
+
+        for idx, (input_subject, expected_subject) in enumerate(test_cases):
+            patch_file = tmp_path / f"test{idx}.patch"
+            patch_file.write_text(
+                create_sample_patch(with_ticket=True, subject=input_subject)
+            )
+
+            # Call fix_subject_line to modify the file
+            security_deploy.fix_subject_line(str(patch_file))
+
+            # Read the modified content
+            patch_content = patch_file.read_text()
+
+            # Check that the expected subject is in the content
+            assert (
+                expected_subject in patch_content
+            ), f"Test case {idx} failed: expected '{expected_subject}' in {patch_content}"
 
     def test_get_repository_from_arg(self, app):
         """Test getting repository from command argument."""
