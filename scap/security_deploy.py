@@ -159,7 +159,7 @@ class DeploySecurityPatch(cli.Application):
         self.get_logger().info(f'Will apply patch to branches: {", ".join(branches)}')
 
         # Store patches and commit to /srv/patches
-        patch_path_arg = self.config.get("patch_path", "/srv/patches")
+        patch_path_arg = self.config["patch_path"]
 
         for branch in branches:
             version = branch.replace("php-", "")
