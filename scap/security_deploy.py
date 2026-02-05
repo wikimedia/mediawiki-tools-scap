@@ -189,8 +189,8 @@ class DeploySecurityPatch(cli.Application):
 
             # Copy patch file
             shutil.copy2(patch_path, new_patch_path)
-            # Remove original file permissions to avoid world-writable files
-            os.chmod(new_patch_path, 0o644)
+             # Apply umask to the existing file mode
+            os.chmod(new_patch_path, os.stat(new_patch_path).st_mode & ~self.config["umask"])
 
             self.get_logger().info(f"Copied patch to {new_patch_path}")
 
