@@ -167,7 +167,8 @@ class TestDeploySecurityPatchCommand:
     @pytest.fixture
     def sample_patch(self, tmp_path):
         """Create a sample patch file."""
-        patch_file = tmp_path / "test.patch"
+        patch_file = tmp_path / "input" / "test.patch"
+        patch_file.parent.mkdir()
         patch_file.write_text(create_sample_patch(with_ticket=True))
         return str(patch_file)
 
