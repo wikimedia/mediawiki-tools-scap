@@ -139,11 +139,11 @@ class DeploySecurityPatch(cli.Application):
         self.get_logger().info(f'Will apply patch to versions: {", ".join(branches)}')
 
         # Store patches and commit to /srv/patches
-        patch_path_arg = self.config["patch_path"]
-        check_git_config(patch_path_arg)
+        patch_path = self.config["patch_path"]
+        check_git_config(patch_path)
 
         for version in branches:
-            patches_dir = os.path.join(patch_path_arg, f"php-{version}", repo)
+            patches_dir = os.path.join(patch_path, f"php-{version}", repo)
 
             if os.path.exists(patches_dir) and not git_is_clean(patches_dir):
                 utils.abort(f"Git repository in {patches_dir} has uncommitted changes, exiting")
