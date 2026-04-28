@@ -21,15 +21,14 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 """
 
-import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 from typing import List
 from pathlib import Path
-from scap import cli
+from scap import cli, utils
+from scap.patches import git_is_clean
+from scap.runcmd import gitcmd, FailedCommand
 
 
 def get_tickets_from_patch(patch_path: str) -> List[str]:
@@ -38,27 +37,6 @@ def get_tickets_from_patch(patch_path: str) -> List[str]:
     # Only look in the part before the first diff
     commit_msg = re.split(r"^diff --git", content, flags=re.M)[0]
     return re.findall(r"\bT\d+\b", commit_msg)
-
-
-def get_sync_path_from_patch(patch_path: str) -> str:
-    """Extract the most common path from patch to use for sync."""
-    content = Path(patch_path).read_text()
-
-    # Regex to find all files modified in the patch
-    files = re.findall(r"^diff --git a/(.+?) b/(.+?)(?:\s|$)", content, re.M)
-    # Filter for valid file paths (ignoring tests and null devices)
-    paths = [f[0] for f in files if f[0] == f[1] and not f[0].startswith("tests/")]
-
-    if not paths:
-        return ""
-    if len(paths) == 1:
-        return paths[0]
-
-    try:
-        # Returns the longest common sub-path (directory)
-        return os.path.commonpath(paths)
-    except ValueError:
-        return ""
 
 
 def fix_subject_line(patch_path: str) -> None:
@@ -72,7 +50,7 @@ def fix_subject_line(patch_path: str) -> None:
     if not match:
         return
 
-    prefix, subject = match.groups()
+    _, subject = match.groups()
     new_subject = subject
 
     if subject.startswith("[SECURITY] "):
@@ -87,11 +65,10 @@ def fix_subject_line(patch_path: str) -> None:
 def check_git_config(repo_path: str) -> None:
     """Verify git user.name and user.email are configured."""
     for key in ["user.name", "user.email"]:
-        result = subprocess.run(
-            ["git", "config", key], cwd=repo_path, capture_output=True
-        )
-        if result.returncode != 0:
-            sys.exit(f"git {key} is not set in {repo_path}. Please configure it.")
+        try:
+            gitcmd("config", key, cwd=repo_path)
+        except FailedCommand:
+            utils.abort(f"git {key} is not set in {repo_path}. Please configure it.")
 
 
 def get_next_patch_number(patches_dir: str) -> str:
@@ -127,6 +104,7 @@ class DeploySecurityPatch(cli.Application):
         "--branch",
         help="Specific branch to apply to (e.g., 1.43.0-wmf.5). Defaults to all active branches.",
         default=None,
+        type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
     )
     def main(self, *extra_args):
         """Main entry point for deploy-security-patch command."""
@@ -134,19 +112,21 @@ class DeploySecurityPatch(cli.Application):
         # Validate patch file exists
         patch_path = os.path.abspath(self.arguments.patch)
         if not os.path.exists(patch_path):
-            sys.exit(f"Patch file not found: {patch_path}")
+            utils.abort(f"Patch file not found: {patch_path}")
+        
+        os.umask(self.config["umask"]) 
 
         # Extract information from patch
         tickets = get_tickets_from_patch(patch_path)
         if not tickets:
-            sys.exit("No ticket (T#####) found in patch, exiting")
+            utils.abort("No ticket (T#####) found in patch, exiting")
 
         primary_ticket = tickets[0]
         self.get_logger().info(f'Found ticket(s): {", ".join(tickets)}')
 
         # Fix subject line to have proper SECURITY: prefix
         fix_subject_line(patch_path)
-
+        
         # Determine repository
         repo = self._get_repository()
 
@@ -154,34 +134,22 @@ class DeploySecurityPatch(cli.Application):
         branches = self._get_branches()
 
         if not branches:
-            sys.exit("No branches selected")
+            utils.abort("No branches selected")
 
-        self.get_logger().info(f'Will apply patch to branches: {", ".join(branches)}')
+        self.get_logger().info(f'Will apply patch to versions: {", ".join(branches)}')
 
         # Store patches and commit to /srv/patches
         patch_path_arg = self.config["patch_path"]
+        check_git_config(patch_path_arg)
 
-        for branch in branches:
-            version = branch.replace("php-", "")
-            patches_dir = os.path.join(patch_path_arg, version, repo)
+        for version in branches:
+            patches_dir = os.path.join(patch_path_arg, f"php-{version}", repo)
 
-            # Create directory if needed
+            if os.path.exists(patches_dir) and not git_is_clean(patches_dir):
+                utils.abort(f"Git repository in {patches_dir} has uncommitted changes, exiting")
+
             os.makedirs(patches_dir, exist_ok=True)
-
-            # Check git status
-            check_git_config(patch_path_arg)
-
-            try:
-                result = subprocess.run(
-                    ["git", "diff", "--quiet"], cwd=patches_dir, capture_output=True
-                )
-                if result.returncode != 0:
-                    sys.exit(
-                        f"Git repository in {patches_dir} has uncommitted changes, exiting"
-                    )
-            except subprocess.CalledProcessError:
-                pass  # No changes is fine
-
+            
             # Get next patch number
             patch_number = get_next_patch_number(patches_dir)
             new_patch_name = f"{patch_number}-{primary_ticket}.patch"
@@ -189,36 +157,22 @@ class DeploySecurityPatch(cli.Application):
 
             # Copy patch file
             shutil.copy2(patch_path, new_patch_path)
-             # Apply umask to the existing file mode
-            os.chmod(new_patch_path, os.stat(new_patch_path).st_mode & ~self.config["umask"])
 
             self.get_logger().info(f"Copied patch to {new_patch_path}")
 
             # Git add and commit
             try:
-                subprocess.run(
-                    ["git", "add", new_patch_name],
-                    cwd=patches_dir,
-                    check=True,
-                    capture_output=True,
-                )
+                gitcmd("add", new_patch_name, cwd=patches_dir)
 
-                commit_msg = f"Add patch for {primary_ticket} on branch {version}"
-                subprocess.run(
-                    ["git", "commit", "-m", commit_msg],
-                    cwd=patches_dir,
-                    check=True,
-                    capture_output=True,
-                )
+                commit_msg = f"Add patch for {primary_ticket} on version {version}"
+                gitcmd("commit", "-m", commit_msg, cwd=patches_dir)
 
                 self.get_logger().info(f"Committed patch to git: {commit_msg}")
-            except subprocess.CalledProcessError as e:
-                sys.exit(f"Failed to commit patch: {e}")
+            except FailedCommand as e:
+                utils.abort(f"Failed to commit patch: {e}")
 
-        # Apply patches using scap apply-patches
-        self.get_logger().info("Applying patches...")
-        for branch in branches:
-            version = branch.replace("php-", "")
+            # Apply patches using scap apply-patches
+            self.get_logger().info("Applying patches...")
             self._apply_patches_for_version(version)
 
         # Pause before sync
@@ -226,7 +180,6 @@ class DeploySecurityPatch(cli.Application):
             "\nPatches applied and linted. Press Enter to continue with sync (or Ctrl-C to abort)..."
         )
 
-        # Always run sync
         self._run_sync()
 
         self.announce(
@@ -271,71 +224,24 @@ class DeploySecurityPatch(cli.Application):
                 print("Invalid choice, please select 1, 2, or 3")
 
     def _get_branches(self) -> List[str]:
-        """Determine which branches to apply patch to.
+        """Determine which versions to apply patch to.
 
         Returns:
-            List of branch names (e.g., ['php-1.43.0-wmf.5', 'php-1.43.0-wmf.6'])
+            List of version strings (e.g., ['1.43.0-wmf.5', '1.43.0-wmf.6'])
         """
         if self.arguments.branch:
-            branch = self.arguments.branch
-            if not branch.startswith("php-"):
-                branch = "php-" + branch
-            return [branch]
+            return [self.arguments.branch]
 
-        # Default: Get all active versions from wikiversions.json
-        wikiversions_path = os.path.join(
-            self.config.get("stage_dir", "/srv/mediawiki-staging"), "wikiversions.json"
-        )
-
-        try:
-            with open(wikiversions_path, "r") as f:
-                versions_json = json.load(f)
-                branches = sorted(set(versions_json.values()))
-        except FileNotFoundError:
-            sys.exit(f"Could not find {wikiversions_path}")
-
-        if not branches:
-            sys.exit("No active versions found in wikiversions.json")
-
-        return branches
+        return self.active_wikiversions("stage")
 
     def _apply_patches_for_version(self, version: str) -> None:
-        """Apply patches for a specific version using scap apply-patches.
-
-        Args:
-            version: Version string (e.g., '1.43.0-wmf.5')
-        """
-        # Run scap apply-patches for this version
-        cmd = [
-            self.get_script_path(),
-            "apply-patches",
-            "--train",
-            version,
-        ]
-
-        # Add any -D defines from current command
+        cmd = ["apply-patches", "--train", version]
         for key, value in self.cli_defines.items():
             cmd.extend(["-D", f"{key}:{value}"])
-
-        self.get_logger().info(f'Running: {" ".join(cmd)}')
-
-        try:
-            subprocess.run(cmd, check=True, capture_output=False)
-        except subprocess.CalledProcessError as e:
-            sys.exit(f"Failed to apply patches for {version}: {e}")
+        self.scap_check_call(cmd)
 
     def _run_sync(self) -> None:
-        """Run scap sync-world with pause after testservers."""
-        cmd = [self.get_script_path(), "sync-world", "--pause-after-testserver-sync"]
-
-        # Add any -D defines from current command
+        cmd = ["sync-world", "--pause-after-testserver-sync"]
         for key, value in self.cli_defines.items():
             cmd.extend(["-D", f"{key}:{value}"])
-
-        self.get_logger().info(f'Running: {" ".join(cmd)}')
-
-        try:
-            # Run with inherit so output shows in real-time
-            subprocess.run(cmd, check=True)
-        except subprocess.CalledProcessError as e:
-            sys.exit(f"Sync failed: {e}")
+        self.scap_check_call(cmd)

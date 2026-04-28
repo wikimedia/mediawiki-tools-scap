@@ -36,13 +36,12 @@ def init_git_repo(repo_path):
 def create_sample_patch(
     with_ticket=True, subject="Subject: [PATCH] Fix issue", files=None
 ):
-    """Refactored to allow multiple files easily."""
+    """Create a sample patch file content."""
     ticket = "Bug: T12345\n" if with_ticket else ""
     files = files or ["includes/Example.php"]
 
     diffs = []
     for f in files:
-        # Black wants the f-string on its own line and the closing paren/strip separated
         diff_content = textwrap.dedent(
             f"""
             diff --git a/{f} b/{f}
@@ -68,72 +67,37 @@ def create_sample_patch(
 
 
 class TestHelperFunctions:
-    def test_get_sync_path_from_patch(self, tmp_path):
-        patch_file = tmp_path / "test.patch"
-
-        # Case 1: Single file (returns file)
-        patch_file.write_text(create_sample_patch(files=["includes/Example.php"]))
-        assert (
-            security_deploy.get_sync_path_from_patch(str(patch_file))
-            == "includes/Example.php"
-        )
-
-        # Case 2: Multiple files in same subdir (returns subdir)
-        patch_file.write_text(
-            create_sample_patch(files=["includes/api/A.php", "includes/api/B.php"])
-        )
-        assert (
-            security_deploy.get_sync_path_from_patch(str(patch_file)) == "includes/api"
-        )
-
-        # Case 3: No common path (returns empty string)
-        patch_file.write_text(create_sample_patch(files=["A.php", "B.php"]))
-        assert security_deploy.get_sync_path_from_patch(str(patch_file)) == ""
-
-
-class TestDeploySecurityPatchCommand:
-    """Test the DeploySecurityPatch command class."""
-
-    @pytest.fixture
-    def app(self, tmp_path):
-        """Create a DeploySecurityPatch app instance with test configuration."""
-        app = security_deploy.DeploySecurityPatch("scap")
-
-        # Set up directory structure
-        patches_dir = tmp_path / "patches"
-        patches_dir.mkdir()
-        init_git_repo(patches_dir)
-
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        # Create wikiversions.json
-        wikiversions = {"testwiki": "php-1.43.0-wmf.5", "enwiki": "php-1.43.0-wmf.6"}
-        (stage_dir / "wikiversions.json").write_text(json.dumps(wikiversions))
-
-        app.config = {
-            "patch_path": str(patches_dir),
-            "stage_dir": str(stage_dir),
-        }
-
-        app.cli_defines = {}
-        app.get_logger = MagicMock()
-        app.announce = MagicMock()
-        app.get_script_path = MagicMock(return_value="/usr/bin/scap")
-
-        return app
-
-    @pytest.fixture
-    def sample_patch(self, tmp_path):
-        """Create a sample patch file."""
+    def test_get_tickets_from_patch(self, tmp_path):
+        """Test that ticket numbers are extracted from patch commit message."""
         patch_file = tmp_path / "test.patch"
         patch_file.write_text(create_sample_patch(with_ticket=True))
-        return str(patch_file)
+        tickets = security_deploy.get_tickets_from_patch(str(patch_file))
+        assert tickets == ["T12345"]
 
-    def test_subject_line(self, tmp_path):
-        """Test that fix_subject_line properly adds SECURITY: prefix"""
+    def test_get_tickets_from_patch_no_ticket(self, tmp_path):
+        """Test that empty list is returned when no ticket is found."""
+        patch_file = tmp_path / "test.patch"
+        patch_file.write_text(create_sample_patch(with_ticket=False))
+        tickets = security_deploy.get_tickets_from_patch(str(patch_file))
+        assert tickets == []
+
+    def test_get_next_patch_number_empty_dir(self, tmp_path):
+        """Test patch numbering in empty directory."""
+        assert security_deploy.get_next_patch_number(str(tmp_path)) == "01"
+
+    def test_get_next_patch_number_nonexistent_dir(self, tmp_path):
+        """Test patch numbering for nonexistent directory."""
+        assert security_deploy.get_next_patch_number(str(tmp_path / "nonexistent")) == "01"
+
+    def test_get_next_patch_number_existing_patches(self, tmp_path):
+        """Test patch numbering increments correctly."""
+        (tmp_path / "01-T12345.patch").touch()
+        (tmp_path / "02-T12346.patch").touch()
+        assert security_deploy.get_next_patch_number(str(tmp_path)) == "03"
+
+    def test_fix_subject_line(self, tmp_path):
+        """Test that fix_subject_line properly adds SECURITY: prefix."""
         test_cases = [
-            # (input_subject, expected_subject_after_fix)
             (
                 "Subject: [PATCH] Security issue",
                 "Subject: [PATCH] SECURITY: Security issue",
@@ -158,16 +122,53 @@ class TestDeploySecurityPatchCommand:
                 create_sample_patch(with_ticket=True, subject=input_subject)
             )
 
-            # Call fix_subject_line to modify the file
             security_deploy.fix_subject_line(str(patch_file))
 
-            # Read the modified content
             patch_content = patch_file.read_text()
+            assert expected_subject in patch_content, (
+                f"Test case {idx} failed: expected '{expected_subject}' in {patch_content}"
+            )
 
-            # Check that the expected subject is in the content
-            assert (
-                expected_subject in patch_content
-            ), f"Test case {idx} failed: expected '{expected_subject}' in {patch_content}"
+
+class TestDeploySecurityPatchCommand:
+    """Test the DeploySecurityPatch command class."""
+
+    @pytest.fixture
+    def app(self, tmp_path):
+        """Create a DeploySecurityPatch app instance with test configuration."""
+        app = security_deploy.DeploySecurityPatch("scap")
+
+        # Set up directory structure
+        patches_dir = tmp_path / "patches"
+        patches_dir.mkdir()
+        init_git_repo(patches_dir)
+
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        # Create wikiversions.json with plain version values
+        wikiversions = {"testwiki": "php-1.43.0-wmf.5", "enwiki": "php-1.43.0-wmf.6"}
+        (stage_dir / "wikiversions.json").write_text(json.dumps(wikiversions))
+
+        app.config = {
+            "patch_path": str(patches_dir),
+            "stage_dir": str(stage_dir),
+            "umask": 0o022,
+        }
+
+        app.cli_defines = {}
+        app.get_logger = MagicMock()
+        app.announce = MagicMock()
+        app.scap_check_call = MagicMock()
+
+        return app
+
+    @pytest.fixture
+    def sample_patch(self, tmp_path):
+        """Create a sample patch file."""
+        patch_file = tmp_path / "test.patch"
+        patch_file.write_text(create_sample_patch(with_ticket=True))
+        return str(patch_file)
 
     def test_get_repository_from_arg(self, app):
         """Test getting repository from command argument."""
@@ -194,130 +195,69 @@ class TestDeploySecurityPatchCommand:
         assert repo == "skins/Vector"
 
     def test_get_branches_from_arg(self, app):
-        """Test getting branches from command argument."""
+        """Test getting versions from command argument returns plain version string."""
         app.arguments = MagicMock()
         app.arguments.branch = "1.43.0-wmf.5"
 
         branches = app._get_branches()
-        assert branches == ["php-1.43.0-wmf.5"]
-
-    def test_get_branches_normalizes(self, app):
-        """Test that branch names are normalized with php- prefix."""
-        app.arguments = MagicMock()
-        app.arguments.branch = "1.43.0-wmf.5"
-
-        branches = app._get_branches()
-        assert branches == ["php-1.43.0-wmf.5"]
-
-    def test_get_branches_already_normalized(self, app):
-        """Test that branch names with php- prefix are not double-prefixed."""
-        app.arguments = MagicMock()
-        app.arguments.branch = "php-1.43.0-wmf.5"
-
-        branches = app._get_branches()
-        assert branches == ["php-1.43.0-wmf.5"]
+        assert branches == ["1.43.0-wmf.5"]
 
     def test_get_branches_from_wikiversions(self, app):
-        """Test getting branches from wikiversions.json when no branch arg provided (defaults to all)."""
+        """Test getting versions from wikiversions.json returns plain version strings."""
         app.arguments = MagicMock()
         app.arguments.branch = None
 
         branches = app._get_branches()
-        assert set(branches) == {"php-1.43.0-wmf.5", "php-1.43.0-wmf.6"}
+        assert set(branches) == {"1.43.0-wmf.5", "1.43.0-wmf.6"}
 
-    @patch("subprocess.run")
-    def test_apply_patches_for_version(self, mock_run, app):
-        """Test applying patches for a version."""
-        mock_run.return_value = MagicMock(returncode=0)
-
+    def test_apply_patches_for_version(self, app):
+        """Test applying patches for a version calls scap_check_call correctly."""
         app._apply_patches_for_version("1.43.0-wmf.5")
 
-        # Check that subprocess was called with correct command
-        assert mock_run.called
-        args = mock_run.call_args[0][0]
-        assert "/usr/bin/scap" in args
-        assert "apply-patches" in args
-        assert "--train" in args
-        assert "1.43.0-wmf.5" in args
+        app.scap_check_call.assert_called_once()
+        cmd = app.scap_check_call.call_args[0][0]
+        assert "apply-patches" in cmd
+        assert "--train" in cmd
+        assert "1.43.0-wmf.5" in cmd
 
-    @patch("subprocess.run")
-    def test_apply_patches_for_version_with_defines(self, mock_run, app):
+    def test_apply_patches_for_version_with_defines(self, app):
         """Test applying patches with -D defines."""
-        mock_run.return_value = MagicMock(returncode=0)
         app.cli_defines = {"test_key": "test_value"}
 
         app._apply_patches_for_version("1.43.0-wmf.5")
 
-        args = mock_run.call_args[0][0]
-        assert "-D" in args
-        assert "test_key:test_value" in args
+        cmd = app.scap_check_call.call_args[0][0]
+        assert "-D" in cmd
+        assert "test_key:test_value" in cmd
 
-    @patch("subprocess.run")
-    def test_run_sync(self, mock_run, app):
-        """Test running sync command."""
-        mock_run.return_value = MagicMock(returncode=0)
-
+    def test_run_sync(self, app):
+        """Test running sync command calls scap_check_call correctly."""
         app._run_sync()
 
-        # Check that subprocess was called
-        assert mock_run.called
-        args = mock_run.call_args[0][0]
-        assert "/usr/bin/scap" in args
-        assert "sync-world" in args
-        assert "--pause-after-testserver-sync" in args
+        app.scap_check_call.assert_called_once()
+        cmd = app.scap_check_call.call_args[0][0]
+        assert "sync-world" in cmd
+        assert "--pause-after-testserver-sync" in cmd
 
-    @patch("subprocess.run")
     @patch("shutil.copy2")
-    @patch("os.chmod")
-    @patch("os.makedirs")
     @patch("builtins.input", return_value="")
-    def test_main_full_workflow(
-        self,
-        mock_input,
-        mock_makedirs,
-        mock_chmod,
-        mock_copy,
-        mock_run,
-        app,
-        sample_patch,
-    ):
+    def test_main_full_workflow(self, mock_input, mock_copy, app, sample_patch):
         """Test the full workflow of deploying a patch."""
-
-        # Configure mock subprocess calls
-        def subprocess_side_effect(cmd, **kwargs):
-            # Mock successful git operations
-            result = MagicMock()
-            result.returncode = 0
-            result.stdout = ""
-            return result
-
-        mock_run.side_effect = subprocess_side_effect
-
-        # Set up arguments
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
 
-        # Run main
         exit_code = app.main()
 
-        # Verify success
         assert exit_code == 0
-
-        # Verify patch was copied
         assert mock_copy.called
-
-        # Verify input was called for the sync pause
         assert mock_input.called
-
-        # Verify announcement was made
         assert app.announce.called
         assert "T12345" in str(app.announce.call_args)
 
     def test_main_no_ticket_in_patch(self, app, tmp_path):
         """Test that main exits if no ticket is found in patch."""
-        # Create patch without ticket
         patch_file = tmp_path / "no_ticket.patch"
         patch_file.write_text(create_sample_patch(with_ticket=False))
 
@@ -339,31 +279,59 @@ class TestDeploySecurityPatchCommand:
 
         assert "not found" in str(excinfo.value)
 
+    def test_main_creates_php_prefixed_directory(self, app, sample_patch):
+        """Test that main creates php-<version> directory structure."""
+        app.arguments = MagicMock()
+        app.arguments.patch = sample_patch
+        app.arguments.repo = "core"
+        app.arguments.branch = "1.43.0-wmf.5"
+
+        with patch("builtins.input", return_value=""):
+            app.main()
+
+        expected_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
+        assert os.path.exists(expected_dir)
+
+    def test_main_aborts_on_dirty_git(self, app, sample_patch):
+        """Test that main aborts if patches directory has uncommitted changes."""
+        app.arguments = MagicMock()
+        app.arguments.patch = sample_patch
+        app.arguments.repo = "core"
+        app.arguments.branch = "1.43.0-wmf.5"
+
+        # Create the patches dir with an uncommitted file
+        patches_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
+        os.makedirs(patches_dir)
+        (open(os.path.join(patches_dir, "dirty.patch"), "w")).close()
+
+        with patch("scap.security_deploy.git_is_clean", return_value=False):
+            with pytest.raises(SystemExit) as excinfo:
+                app.main()
+
+        assert "uncommitted changes" in str(excinfo.value)
+
 
 class TestIntegration:
     """Integration tests that use real git operations."""
 
     def test_full_patch_workflow(self, tmp_path):
         """Test complete patch deployment workflow with real git."""
-        # Set up directory structure
         patches_base = tmp_path / "patches"
         patches_base.mkdir()
         init_git_repo(patches_base)
 
-        version_dir = patches_base / "1.43.0-wmf.5" / "core"
+        # Directory uses php- prefix as the code now creates
+        version_dir = patches_base / "php-1.43.0-wmf.5" / "core"
         version_dir.mkdir(parents=True)
 
-        # Create a patch file
         patch_file = tmp_path / "test.patch"
         patch_file.write_text(create_sample_patch(with_ticket=True))
 
-        # Copy patch
         patch_num = security_deploy.get_next_patch_number(str(version_dir))
         new_patch = version_dir / f"{patch_num}-T12345.patch"
         shutil.copy2(patch_file, new_patch)
         os.chmod(new_patch, 0o644)
 
-        # Git add and commit
         subprocess.run(
             ["git", "add", str(new_patch.relative_to(patches_base))],
             cwd=patches_base,
@@ -377,7 +345,6 @@ class TestIntegration:
             capture_output=True,
         )
 
-        # Verify patch exists and is committed
         assert new_patch.exists()
         result = subprocess.run(
             ["git", "log", "--oneline"],
