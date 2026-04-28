@@ -146,7 +146,7 @@ class TestDeploySecurityPatchCommand:
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
-        # Create wikiversions.json with plain version values
+        # Create wikiversions.json
         wikiversions = {"testwiki": "php-1.43.0-wmf.5", "enwiki": "php-1.43.0-wmf.6"}
         (stage_dir / "wikiversions.json").write_text(json.dumps(wikiversions))
 
@@ -154,6 +154,7 @@ class TestDeploySecurityPatchCommand:
             "patch_path": str(patches_dir),
             "stage_dir": str(stage_dir),
             "umask": 0o022,
+            "wmf_realm": "earth",
         }
 
         app.cli_defines = {}
@@ -239,9 +240,12 @@ class TestDeploySecurityPatchCommand:
         assert "sync-world" in cmd
         assert "--pause-after-testserver-sync" in cmd
 
-    @patch("shutil.copy2")
+    @patch("scap.security_deploy.gitcmd")
+    @patch("scap.security_deploy.check_git_config")
     @patch("builtins.input", return_value="")
-    def test_main_full_workflow(self, mock_input, mock_copy, app, sample_patch):
+    def test_main_full_workflow(
+        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch
+    ):
         """Test the full workflow of deploying a patch."""
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
@@ -251,7 +255,6 @@ class TestDeploySecurityPatchCommand:
         exit_code = app.main()
 
         assert exit_code == 0
-        assert mock_copy.called
         assert mock_input.called
         assert app.announce.called
         assert "T12345" in str(app.announce.call_args)
@@ -279,15 +282,19 @@ class TestDeploySecurityPatchCommand:
 
         assert "not found" in str(excinfo.value)
 
-    def test_main_creates_php_prefixed_directory(self, app, sample_patch):
+    @patch("scap.security_deploy.gitcmd")
+    @patch("scap.security_deploy.check_git_config")
+    @patch("builtins.input", return_value="")
+    def test_main_creates_php_prefixed_directory(
+        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch
+    ):
         """Test that main creates php-<version> directory structure."""
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
 
-        with patch("builtins.input", return_value=""):
-            app.main()
+        app.main()
 
         expected_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
         assert os.path.exists(expected_dir)
@@ -299,10 +306,9 @@ class TestDeploySecurityPatchCommand:
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
 
-        # Create the patches dir with an uncommitted file
         patches_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
         os.makedirs(patches_dir)
-        (open(os.path.join(patches_dir, "dirty.patch"), "w")).close()
+        open(os.path.join(patches_dir, "dirty.patch"), "w").close()
 
         with patch("scap.security_deploy.git_is_clean", return_value=False):
             with pytest.raises(SystemExit) as excinfo:

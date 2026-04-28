@@ -113,8 +113,8 @@ class DeploySecurityPatch(cli.Application):
         patch_path = os.path.abspath(self.arguments.patch)
         if not os.path.exists(patch_path):
             utils.abort(f"Patch file not found: {patch_path}")
-        
-        os.umask(self.config["umask"]) 
+
+        os.umask(self.config["umask"])
 
         # Extract information from patch
         tickets = get_tickets_from_patch(patch_path)
@@ -126,7 +126,7 @@ class DeploySecurityPatch(cli.Application):
 
         # Fix subject line to have proper SECURITY: prefix
         fix_subject_line(patch_path)
-        
+
         # Determine repository
         repo = self._get_repository()
 
@@ -149,7 +149,7 @@ class DeploySecurityPatch(cli.Application):
                 utils.abort(f"Git repository in {patches_dir} has uncommitted changes, exiting")
 
             os.makedirs(patches_dir, exist_ok=True)
-            
+
             # Get next patch number
             patch_number = get_next_patch_number(patches_dir)
             new_patch_name = f"{patch_number}-{primary_ticket}.patch"
