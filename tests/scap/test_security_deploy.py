@@ -151,7 +151,6 @@ class TestDeploySecurityPatchCommand:
         (stage_dir / "wikiversions.json").write_text(json.dumps(wikiversions))
 
         app.config = {
-            "patch_path": str(patches_dir),
             "stage_dir": str(stage_dir),
             "umask": 0o022,
             "wmf_realm": "earth",
@@ -245,13 +244,14 @@ class TestDeploySecurityPatchCommand:
     @patch("scap.security_deploy.check_git_config")
     @patch("builtins.input", return_value="")
     def test_main_full_workflow(
-        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch
+        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch, tmp_path
     ):
         """Test the full workflow of deploying a patch."""
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
+        app.arguments.patch_path = str(tmp_path / "patches")
 
         exit_code = app.main()
 
@@ -287,27 +287,29 @@ class TestDeploySecurityPatchCommand:
     @patch("scap.security_deploy.check_git_config")
     @patch("builtins.input", return_value="")
     def test_main_creates_php_prefixed_directory(
-        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch
+        self, mock_input, mock_check_git, mock_gitcmd, app, sample_patch, tmp_path
     ):
         """Test that main creates php-<version> directory structure."""
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
+        app.arguments.patch_path = str(tmp_path / "patches")
 
         app.main()
 
-        expected_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
+        expected_dir = os.path.join(app.arguments.patch_path, "php-1.43.0-wmf.5", "core")
         assert os.path.exists(expected_dir)
 
-    def test_main_aborts_on_dirty_git(self, app, sample_patch):
+    def test_main_aborts_on_dirty_git(self, app, sample_patch, tmp_path):
         """Test that main aborts if patches directory has uncommitted changes."""
         app.arguments = MagicMock()
         app.arguments.patch = sample_patch
         app.arguments.repo = "core"
         app.arguments.branch = "1.43.0-wmf.5"
+        app.arguments.patch_path = str(tmp_path / "patches")
 
-        patches_dir = os.path.join(app.config["patch_path"], "php-1.43.0-wmf.5", "core")
+        patches_dir = os.path.join(app.arguments.patch_path, "php-1.43.0-wmf.5", "core")
         os.makedirs(patches_dir)
         open(os.path.join(patches_dir, "dirty.patch"), "w").close()
 

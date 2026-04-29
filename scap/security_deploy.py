@@ -3,6 +3,7 @@
 scap.security_deploy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Deploy security patches
+Based on the deploy_security.py script by Lucas Werkmeister
 
 Copyright © 2026 Wikimedia Foundation and Contributors.
 
@@ -106,6 +107,11 @@ class DeploySecurityPatch(cli.Application):
         default=None,
         type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
     )
+    @cli.argument(
+        "--patch-path",
+        default="/srv/patches",
+        help="Base directory for patch storage (default: /srv/patches)",
+    )
     def main(self, *extra_args):
         """Main entry point for deploy-security-patch command."""
 
@@ -139,11 +145,11 @@ class DeploySecurityPatch(cli.Application):
         self.get_logger().info(f'Will apply patch to versions: {", ".join(branches)}')
 
         # Store patches and commit to /srv/patches
-        patch_path = self.config["patch_path"]
-        check_git_config(patch_path)
+        patches_base = self.arguments.patch_path
+        check_git_config(patches_base)
 
         for version in branches:
-            patches_dir = os.path.join(patch_path, f"php-{version}", repo)
+            patches_dir = os.path.join(patches_base, f"php-{version}", repo)
 
             if os.path.exists(patches_dir) and not git_is_clean(patches_dir):
                 utils.abort(f"Git repository in {patches_dir} has uncommitted changes, exiting")
