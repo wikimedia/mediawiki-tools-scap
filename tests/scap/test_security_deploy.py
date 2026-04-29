@@ -87,7 +87,9 @@ class TestHelperFunctions:
 
     def test_get_next_patch_number_nonexistent_dir(self, tmp_path):
         """Test patch numbering for nonexistent directory."""
-        assert security_deploy.get_next_patch_number(str(tmp_path / "nonexistent")) == "01"
+        assert (
+            security_deploy.get_next_patch_number(str(tmp_path / "nonexistent")) == "01"
+        )
 
     def test_get_next_patch_number_existing_patches(self, tmp_path):
         """Test patch numbering increments correctly."""
@@ -125,9 +127,9 @@ class TestHelperFunctions:
             security_deploy.fix_subject_line(str(patch_file))
 
             patch_content = patch_file.read_text()
-            assert expected_subject in patch_content, (
-                f"Test case {idx} failed: expected '{expected_subject}' in {patch_content}"
-            )
+            assert (
+                expected_subject in patch_content
+            ), f"Test case {idx} failed: expected '{expected_subject}' in {patch_content}"
 
 
 class TestDeploySecurityPatchCommand:
@@ -298,7 +300,9 @@ class TestDeploySecurityPatchCommand:
 
         app.main()
 
-        expected_dir = os.path.join(app.arguments.patch_path, "php-1.43.0-wmf.5", "core")
+        expected_dir = os.path.join(
+            app.arguments.patch_path, "php-1.43.0-wmf.5", "core"
+        )
         assert os.path.exists(expected_dir)
 
     def test_main_aborts_on_dirty_git(self, app, sample_patch, tmp_path):

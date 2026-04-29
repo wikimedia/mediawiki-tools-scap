@@ -152,7 +152,9 @@ class DeploySecurityPatch(cli.Application):
             patches_dir = os.path.join(patches_base, f"php-{version}", repo)
 
             if os.path.exists(patches_dir) and not git_is_clean(patches_dir):
-                utils.abort(f"Git repository in {patches_dir} has uncommitted changes, exiting")
+                utils.abort(
+                    f"Git repository in {patches_dir} has uncommitted changes, exiting"
+                )
 
             os.makedirs(patches_dir, exist_ok=True)
 
