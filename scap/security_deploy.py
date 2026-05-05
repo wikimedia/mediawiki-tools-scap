@@ -149,7 +149,7 @@ class DeploySecurityPatch(cli.Application):
         check_git_config(patches_base)
 
         for version in branches:
-            patches_dir = os.path.join(patches_base, f"php-{version}", repo)
+            patches_dir = os.path.join(patches_base, version, repo)
 
             if os.path.exists(patches_dir) and not git_is_clean(patches_dir):
                 utils.abort(
