@@ -296,7 +296,7 @@ class TestDeploySecurityPatchCommand:
         assert "T12345" in str(app.announce.call_args)
 
     def test_main_no_ticket_in_patch(self, app, tmp_path):
-        """Test that main exits if no ticket is found in patch."""
+        """Test that main exits if no "Bug:" trailer is found in patch."""
         patch_file = tmp_path / "no_ticket.patch"
         patch_file.write_text(create_sample_patch(with_ticket=False))
 
@@ -306,7 +306,7 @@ class TestDeploySecurityPatchCommand:
         with pytest.raises(SystemExit) as excinfo:
             app.main()
 
-        assert "No ticket" in str(excinfo.value)
+        assert 'No "Bug: T#####" line found' in str(excinfo.value)
 
     def test_main_patch_not_found(self, app):
         """Test that main exits if patch file doesn't exist."""
