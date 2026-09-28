@@ -32,12 +32,13 @@ from scap.patches import git_is_clean
 from scap.runcmd import gitcmd, FailedCommand
 
 
-def get_tickets_from_patch(patch_path: str) -> List[str]:
-    """Extract ticket numbers from the commit message part of the patch."""
-    content = Path(patch_path).read_text()
+def get_tickets_from_content(content: str) -> List[str]:
+    """Extract ticket numbers from the "Bug:" lines of the patch commit message."""
     # Only look in the part before the first diff
     commit_msg = re.split(r"^diff --git", content, flags=re.M)[0]
-    return re.findall(r"\bT\d+\b", commit_msg)
+    # Only accept "Bug:" trailers. A task number in the body of the message can
+    # be a reference to different work.
+    return re.findall(r"^Bug: (T\d+)[ \t]*$", commit_msg, flags=re.M)
 
 
 def fix_subject_line(patch_path: str) -> None:
@@ -91,9 +92,24 @@ def get_next_patch_number(patches_dir: str) -> str:
     "deploy-security-patch",
     help="Deploy a security patch",
     primary_deploy_server_only=True,
+    require_tty_multiplexer=True,
 )
 class DeploySecurityPatch(cli.Application):
-    """Scap subcommand to deploy security patches"""
+    """Deploy a security patch.
+
+    For each selected version, this command copies the patch file into the
+    patches directory, then commits it to the patches repository. It then
+    applies all of the security patches of that version to the staged
+    MediaWiki code. When all versions are done, it deploys the code with
+    sync-world.
+
+    Use --repo to select the repository and --branch to select one version.
+    If you do not give --repo, the command asks for the repository. If you do
+    not give --branch, the command uses all of the active versions.
+
+    The patches directory is /srv/patches. To use a different directory,
+    add -Dpatch_path:/somewhere to the command line.
+    """
 
     @cli.argument("patch", help="Path to the patch file to deploy")
     @cli.argument(
@@ -107,11 +123,6 @@ class DeploySecurityPatch(cli.Application):
         default=None,
         type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
     )
-    @cli.argument(
-        "--patch-path",
-        default="/srv/patches",
-        help="Base directory for patch storage (default: /srv/patches)",
-    )
     def main(self, *extra_args):
         """Main entry point for deploy-security-patch command."""
 
@@ -123,9 +134,9 @@ class DeploySecurityPatch(cli.Application):
         os.umask(self.config["umask"])
 
         # Extract information from patch
-        tickets = get_tickets_from_patch(patch_path)
+        tickets = get_tickets_from_content(Path(patch_path).read_text())
         if not tickets:
-            utils.abort("No ticket (T#####) found in patch, exiting")
+            utils.abort('No "Bug: T#####" line found in patch, exiting')
 
         primary_ticket = tickets[0]
         self.get_logger().info(f'Found ticket(s): {", ".join(tickets)}')
@@ -144,8 +155,8 @@ class DeploySecurityPatch(cli.Application):
 
         self.get_logger().info(f'Will apply patch to versions: {", ".join(branches)}')
 
-        # Store patches and commit to /srv/patches
-        patches_base = self.arguments.patch_path
+        # Store patches and commit to the patches repository
+        patches_base = self.config["patch_path"]
         check_git_config(patches_base)
 
         for version in branches:
@@ -184,8 +195,8 @@ class DeploySecurityPatch(cli.Application):
             self._apply_patches_for_version(version)
 
         # Pause before sync
-        input(
-            "\nPatches applied and linted. Press Enter to continue with sync (or Ctrl-C to abort)..."
+        self.input_line(
+            "Patches applied and linted. Press Enter to continue with sync (or Ctrl-C to abort)..."
         )
 
         self._run_sync()
@@ -202,34 +213,27 @@ class DeploySecurityPatch(cli.Application):
             Repository name (e.g., 'core', 'extensions/VisualEditor', 'skins/Vector')
         """
         if self.arguments.repo:
-            repo = self.arguments.repo
-            # Normalize format
-            if repo.startswith("Extension:"):
-                repo = "extensions/" + repo[10:]
-            elif repo.startswith("Skin:"):
-                repo = "skins/" + repo[5:]
-            return repo
+            return self.arguments.repo
 
-        # Interactive prompt
-        print("\nRepository type:")
-        print("  1) core")
-        print("  2) extension")
-        print("  3) skin")
+        choice = self.prompt_choices(
+            "Repository type?",
+            {"core": "c", "extension": "e", "skin": "s"},
+            "c",
+        )
 
-        while True:
-            choice = input("Select repository type [1]: ").strip() or "1"
-            if choice == "1":
-                return "core"
-            elif choice == "2":
-                ext_name = input("Extension name: ").strip()
-                if ext_name:
-                    return f"extensions/{ext_name}"
-            elif choice == "3":
-                skin_name = input("Skin name: ").strip()
-                if skin_name:
-                    return f"skins/{skin_name}"
-            else:
-                print("Invalid choice, please select 1, 2, or 3")
+        if choice == "c":
+            return "core"
+
+        if choice == "e":
+            name = self.input_line("Extension name: ").strip()
+            if not name:
+                utils.abort("No extension name supplied")
+            return f"extensions/{name}"
+
+        name = self.input_line("Skin name: ").strip()
+        if not name:
+            utils.abort("No skin name supplied")
+        return f"skins/{name}"
 
     def _get_branches(self) -> List[str]:
         """Determine which versions to apply patch to.
@@ -243,13 +247,9 @@ class DeploySecurityPatch(cli.Application):
         return self.active_wikiversions("stage")
 
     def _apply_patches_for_version(self, version: str) -> None:
-        cmd = ["apply-patches", "--train", version]
-        for key, value in self.cli_defines.items():
-            cmd.extend(["-D", f"{key}:{value}"])
-        self.scap_check_call(cmd)
+        self.scap_check_call(
+            ["apply-patches", "--train", version, "--abort-git-am-on-fail"]
+        )
 
     def _run_sync(self) -> None:
-        cmd = ["sync-world", "--pause-after-testserver-sync"]
-        for key, value in self.cli_defines.items():
-            cmd.extend(["-D", f"{key}:{value}"])
-        self.scap_check_call(cmd)
+        self.scap_check_call(["sync-world", "--pause-after-testserver-sync"])
