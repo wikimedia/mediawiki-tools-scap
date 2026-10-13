@@ -970,7 +970,7 @@ class DeploySecurityPatch(PatchOperationBase):
         # The staging lock keeps other changes out of /srv/patches while the
         # patches change. Release the staging lock before sync-world, because
         # sync-world gets the same lock.
-        with self.lock(lock.BACKPORT_LOCK_FILE, reason=sync_message):
+        with self.lock(lock.BACKPORT_LOCK_FILE, kind="backport", reason=sync_message):
             with self.lock_mediawiki_staging(reason="Deploying security patches"):
                 self.setup_patch_environment()
                 patches_head_before = git.sha(self.config["patch_path"], "HEAD")

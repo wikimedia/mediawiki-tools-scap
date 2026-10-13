@@ -869,7 +869,9 @@ class DeployService(cli.Application):
         # The message is the reason of the lock, for whoever waits for it.
         self.prompt_for_message()
 
-        with self.lock(self._lock_file(service)):
+        with self.lock(
+            self._lock_file(service), kind="deploy-service", service=service
+        ):
             soft_errors = False
             if self.arguments.confirm_diffs:
                 soft_errors = self._confirm_diffs(steps) > 0
@@ -988,22 +990,31 @@ class DeployService(cli.Application):
             duration = utils.human_duration(time.time() - started)
             self.announce_final(f"{outcome} {what} (duration: {duration})")
 
+        def record(outcome: str):
+            self.metrics.service_deployment_duration.observe(
+                time.time() - started,
+                service=self.arguments.service,
+                outcome=outcome,
+            )
+
         try:
-            status = self._deploy(plan)
+            outcome = self._deploy(plan)
         # BaseException, so that an interrupt also ends the announcements.
         except BaseException:
             announce_end("Failed")
+            record("failure")
             raise
 
-        announce_end("Finished" if status == 0 else "Failed")
-        return status
+        announce_end("Finished" if outcome == "success" else "Failed")
+        record(outcome)
+        return 0 if outcome == "success" else 1
 
-    def _deploy(self, plan: Plan) -> int:
+    def _deploy(self, plan: Plan) -> str:
         """Deploys the service, one group of the plan at a time.
 
         The steps of one group deploy at the same time. A failure stops the
         deployment and offers to roll back what was already deployed.
-        Returns the exit status of scap.
+        Returns "success", "rolled-back" or "stopped".
         """
         # What a rollback must restore, one list for each group of the plan, in
         # the order that the groups deployed.
@@ -1040,12 +1051,12 @@ class DeployService(cli.Application):
             self.logger.error(f"Deployment of {self.arguments.service} stopped")
             if answer == "b":
                 self._roll_back(rollbacks)
-            else:
-                self.logger.warning("What already deployed stays as it is")
-            return 1
+                return "rolled-back"
+            self.logger.warning("What already deployed stays as it is")
+            return "stopped"
 
         self.logger.info(f"Deployment of {self.arguments.service} complete")
-        return 0
+        return "success"
 
     def _apply_until_it_works(
         self, deployment_group: DeploymentGroup, group: List[HelmfileCommand]
@@ -1087,6 +1098,7 @@ class DeployService(cli.Application):
                 "Exit without rolling back": "x",
             },
             self._prompt_default("r", "b"),
+            operation="service-deployment",
         )
 
     def _assert_checks_run(self, plan: Plan):
@@ -1167,6 +1179,7 @@ class DeployService(cli.Application):
                     "Exit without rolling back": "x",
                 },
                 self._prompt_default("r", "b"),
+                operation="service-checks",
             )
             if answer == "i":
                 self.logger.warning("Ignoring check failures and continuing")
@@ -1255,7 +1268,12 @@ class DeployService(cli.Application):
                 self.logger.error(f"Could not repair {label}: {e}")
                 return False
 
-        self.retry_ignore_or_exit(f"the repair of {label}", repair, may_ignore=False)
+        self.retry_ignore_or_exit(
+            f"the repair of {label}",
+            repair,
+            may_ignore=False,
+            operation="release-repair",
+        )
 
     def _roll_back(self, rollbacks: Dict[DeploymentGroup, List[Rollback]]):
         """Offers to return each deployed release to its revision.
@@ -1321,6 +1339,7 @@ class DeployService(cli.Application):
         self.retry_ignore_or_exit(
             f"the rollback of {releases} in {deployment_group.environment}",
             roll_back_pending,
+            operation="service-rollback",
         )
 
     def _roll_back_all(self, rollbacks: List[Rollback]) -> List[bool]:

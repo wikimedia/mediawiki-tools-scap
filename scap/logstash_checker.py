@@ -116,6 +116,7 @@ class LogstashChecker:
         credentials_file=None,
         wiki=None,
         label=None,
+        metrics=None,
     ):
         self.window_size = window_size
         self.k8s_dep_configs = k8s_dep_configs
@@ -125,9 +126,10 @@ class LogstashChecker:
         self.wiki = wiki
         # Names the checked targets in the log line, e.g. "train canaries".
         self.label = label
+        self.metrics = metrics
         self.logstash = logstash.Logstash(logstash_url, logger, credentials_file)
 
-    def check(self, threshold) -> bool:
+    def check(self, threshold, stage=None) -> bool:
         """
         Returns True if fewer than `threshold` requests logged an error in the
         last self.window_size seconds. Otherwise logs the top 5 errors and
@@ -148,6 +150,11 @@ class LogstashChecker:
             f"Logstash checker counted {count} request(s) with errors "
             f"({hits_total['value']} error(s)){targets} in the last {self.window_size} seconds"
         )
+
+        if self.metrics:
+            self.metrics.logstash_check_error_requests.observe(
+                count, stage=stage, outcome="passed" if count < threshold else "failed"
+            )
 
         if count >= threshold:
             self.logger.error("%s. The threshold is %d.", prefix, threshold)
