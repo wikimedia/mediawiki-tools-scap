@@ -1,37 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Tests for scap.security_deploy module."""
+"""Tests for the deploy-security-patch command in scap.patches."""
 
-import json
 import os
-import shutil
 import subprocess
 import textwrap
 import pytest
 from unittest.mock import patch, MagicMock
 
-from scap import security_deploy
+from scap import patches as patches_module
 from scap.runcmd import FailedCommand
+
+VERSION = "1.43.0-wmf.5"
+
+
+def run_git(repo_path, *args) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo_path, check=True, capture_output=True, text=True
+    ).stdout
 
 
 def init_git_repo(repo_path):
-    """Initialize a git repository with standard test configuration.
-
-    Args:
-        repo_path: Path to initialize git repository
-    """
-    subprocess.run(["git", "init"], cwd=repo_path, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo_path,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo_path,
-        check=True,
-        capture_output=True,
-    )
+    """Initialize a git repository with standard test configuration."""
+    run_git(repo_path, "init")
+    run_git(repo_path, "config", "user.email", "test@example.com")
+    run_git(repo_path, "config", "user.name", "Test User")
 
 
 def create_sample_patch(
@@ -70,14 +62,14 @@ def create_sample_patch(
 class TestHelperFunctions:
     def test_get_tickets_from_content(self):
         """Test that ticket numbers are extracted from patch commit message."""
-        tickets = security_deploy.get_tickets_from_content(
+        tickets = patches_module.get_tickets_from_content(
             create_sample_patch(with_ticket=True)
         )
         assert tickets == ["T12345"]
 
     def test_get_tickets_from_content_no_ticket(self):
         """Test that empty list is returned when no ticket is found."""
-        tickets = security_deploy.get_tickets_from_content(
+        tickets = patches_module.get_tickets_from_content(
             create_sample_patch(with_ticket=False)
         )
         assert tickets == []
@@ -87,30 +79,30 @@ class TestHelperFunctions:
         content = create_sample_patch(with_ticket=True).replace(
             "Bug: T12345", "This is a follow up to T99999.\n\nBug: T12345"
         )
-        tickets = security_deploy.get_tickets_from_content(content)
+        tickets = patches_module.get_tickets_from_content(content)
         assert tickets == ["T12345"]
 
     def test_get_tickets_from_content_ignores_ticket_in_diff(self):
         """Test that a "Bug:" line after the first diff is not a ticket."""
         content = create_sample_patch(with_ticket=False) + "\nBug: T99999\n"
-        tickets = security_deploy.get_tickets_from_content(content)
+        tickets = patches_module.get_tickets_from_content(content)
         assert tickets == []
 
     def test_get_next_patch_number_empty_dir(self, tmp_path):
         """Test patch numbering in empty directory."""
-        assert security_deploy.get_next_patch_number(str(tmp_path)) == "01"
+        assert patches_module.get_next_patch_number(str(tmp_path)) == "01"
 
     def test_get_next_patch_number_nonexistent_dir(self, tmp_path):
         """Test patch numbering for nonexistent directory."""
         assert (
-            security_deploy.get_next_patch_number(str(tmp_path / "nonexistent")) == "01"
+            patches_module.get_next_patch_number(str(tmp_path / "nonexistent")) == "01"
         )
 
     def test_get_next_patch_number_existing_patches(self, tmp_path):
         """Test patch numbering increments correctly."""
         (tmp_path / "01-T12345.patch").touch()
         (tmp_path / "02-T12346.patch").touch()
-        assert security_deploy.get_next_patch_number(str(tmp_path)) == "03"
+        assert patches_module.get_next_patch_number(str(tmp_path)) == "03"
 
     def test_fix_subject_line(self, tmp_path):
         """Test that fix_subject_line properly adds SECURITY: prefix."""
@@ -131,6 +123,10 @@ class TestHelperFunctions:
                 "Subject: [PATCH] SECURITY: Already correct",
                 "Subject: [PATCH] SECURITY: Already correct",
             ),
+            (
+                "Subject: [PATCH] Escape output in MediaWiki\\Html\\Html",
+                "Subject: [PATCH] SECURITY: Escape output in MediaWiki\\Html\\Html",
+            ),
         ]
 
         for idx, (input_subject, expected_subject) in enumerate(test_cases):
@@ -139,7 +135,7 @@ class TestHelperFunctions:
                 create_sample_patch(with_ticket=True, subject=input_subject)
             )
 
-            security_deploy.fix_subject_line(str(patch_file))
+            patches_module.fix_subject_line(str(patch_file))
 
             patch_content = patch_file.read_text()
             assert (
@@ -151,156 +147,254 @@ class TestDeploySecurityPatchCommand:
     """Test the DeploySecurityPatch command class."""
 
     @pytest.fixture
-    def app(self, tmp_path):
-        """Create a DeploySecurityPatch app instance with test configuration."""
-        app = security_deploy.DeploySecurityPatch("scap")
-
-        # Set up directory structure
+    def dirs(self, tmp_path):
+        """Create a patches repository and a staged core checkout."""
         patches_dir = tmp_path / "patches"
         patches_dir.mkdir()
         init_git_repo(patches_dir)
+        (patches_dir / "README").write_text("patches\n")
+        run_git(patches_dir, "add", "README")
+        run_git(patches_dir, "commit", "-m", "Initial commit")
 
         stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
+        core_dir = stage_dir / f"php-{VERSION}"
+        (core_dir / "includes").mkdir(parents=True)
+        init_git_repo(core_dir)
+        (core_dir / "includes" / "Example.php").write_text("<?php\necho 'hello';\n")
+        run_git(core_dir, "add", ".")
+        run_git(core_dir, "commit", "-m", "Initial commit")
 
-        # Create wikiversions.json
-        wikiversions = {"testwiki": "php-1.43.0-wmf.5", "enwiki": "php-1.43.0-wmf.6"}
-        (stage_dir / "wikiversions.json").write_text(json.dumps(wikiversions))
+        return {"patches": patches_dir, "stage": stage_dir, "core": core_dir}
 
+    @pytest.fixture
+    def sample_patch(self, dirs, tmp_path):
+        """Make a real patch for the staged core checkout with git format-patch."""
+        core_dir = dirs["core"]
+        (core_dir / "includes" / "Example.php").write_text(
+            "<?php\necho htmlspecialchars( 'hello' );\n"
+        )
+        run_git(core_dir, "commit", "-a", "-m", "Fix issue\n\nBug: T12345")
+        patch_content = run_git(core_dir, "format-patch", "-1", "--stdout")
+        run_git(core_dir, "reset", "--hard", "HEAD~1")
+
+        patch_file = tmp_path / "input" / "test.patch"
+        patch_file.parent.mkdir()
+        patch_file.write_text(patch_content)
+        return str(patch_file)
+
+    @pytest.fixture
+    def app(self, dirs):
+        """Create a DeploySecurityPatch app instance with test configuration."""
+        app = patches_module.DeploySecurityPatch("scap")
         app.config = {
-            "patch_path": str(patches_dir),
-            "stage_dir": str(stage_dir),
+            "patch_path": str(dirs["patches"]),
+            "stage_dir": str(dirs["stage"]),
             "umask": 0o022,
-            "wmf_realm": "earth",
         }
 
         app.cli_defines = {}
         app.get_logger = MagicMock()
         app.announce = MagicMock()
-        app.scap_check_call = MagicMock()
-        app.input_line = MagicMock(return_value="")
+        app.lock_mediawiki_staging = MagicMock()
+        app.prompt_for_approval_or_exit = MagicMock()
+        app.active_wikiversions = MagicMock(return_value=[VERSION])
 
+        def fake_scap_check_call(cmd):
+            # Run the real patch application code in place of "scap apply-patches"
+            if cmd[0] == "apply-patches":
+                version = cmd[cmd.index("--train") + 1]
+                srcroot = os.path.join(app.config["stage_dir"], f"php-{version}")
+                security_patches = patches_module.SecurityPatches(
+                    os.path.join(app.config["patch_path"], version)
+                )
+                for security_patch in security_patches:
+                    ret = security_patch.apply(srcroot, True, lambda line: None)
+                    if ret in (
+                        patches_module.FAILED,
+                        patches_module.GIT_NOT_CLEAN,
+                        patches_module.ERROR,
+                    ):
+                        raise subprocess.CalledProcessError(1, cmd)
+
+        app.scap_check_call = MagicMock(side_effect=fake_scap_check_call)
+
+        app.arguments = MagicMock()
+        app.arguments.repo = "core"
+        app.arguments.branch = VERSION
         return app
 
-    @pytest.fixture
-    def sample_patch(self, tmp_path):
-        """Create a sample patch file."""
-        patch_file = tmp_path / "input" / "test.patch"
-        patch_file.parent.mkdir()
-        patch_file.write_text(create_sample_patch(with_ticket=True))
-        return str(patch_file)
+    def staged_patch_path(self, app, name="01-T12345.patch"):
+        return os.path.join(app.config["patch_path"], VERSION, "core", name)
+
+    def sync_calls(self, app):
+        return [
+            c for c in app.scap_check_call.call_args_list if "sync-world" in c[0][0]
+        ]
 
     def test_get_repository_from_arg(self, app):
         """Test getting repository from command argument."""
-        app.arguments = MagicMock()
-        app.arguments.repo = "core"
-
-        repo = app._get_repository()
-        assert repo == "core"
-
-    def test_get_repository_arg_is_not_rewritten(self, app):
-        """Test that the --repo value goes through unchanged."""
-        app.arguments = MagicMock()
         app.arguments.repo = "extensions/VisualEditor"
+        assert app._get_repository() == "extensions/VisualEditor"
 
-        repo = app._get_repository()
-        assert repo == "extensions/VisualEditor"
+    @pytest.mark.parametrize(
+        "repo", ["Vector", "extensions/", "extensions/Foo/bar", "core/includes"]
+    )
+    def test_get_repository_rejects_bad_repo(self, app, repo):
+        """Test that a repository that apply-patches does not read is refused."""
+        app.arguments.repo = repo
+        with pytest.raises(SystemExit) as excinfo:
+            app._get_repository()
+        assert "is not valid" in str(excinfo.value)
 
     def test_get_repository_prompt_core(self, app):
         """Test the interactive prompt for core."""
-        app.arguments = MagicMock()
         app.arguments.repo = None
         app.prompt_choices = MagicMock(return_value="c")
-
         assert app._get_repository() == "core"
 
     def test_get_repository_prompt_extension(self, app):
         """Test the interactive prompt for an extension."""
-        app.arguments = MagicMock()
         app.arguments.repo = None
         app.prompt_choices = MagicMock(return_value="e")
         app.input_line = MagicMock(return_value="VisualEditor")
-
         assert app._get_repository() == "extensions/VisualEditor"
 
     def test_get_repository_prompt_skin(self, app):
         """Test the interactive prompt for a skin."""
-        app.arguments = MagicMock()
         app.arguments.repo = None
         app.prompt_choices = MagicMock(return_value="s")
         app.input_line = MagicMock(return_value="Vector")
-
         assert app._get_repository() == "skins/Vector"
 
     def test_get_repository_prompt_empty_name_aborts(self, app):
         """Test that an empty extension name stops the command."""
-        app.arguments = MagicMock()
         app.arguments.repo = None
         app.prompt_choices = MagicMock(return_value="e")
         app.input_line = MagicMock(return_value="")
-
         with pytest.raises(SystemExit) as excinfo:
             app._get_repository()
-
         assert "No extension name" in str(excinfo.value)
 
     def test_get_branches_from_arg(self, app):
-        """Test getting versions from command argument returns plain version string."""
-        app.arguments = MagicMock()
-        app.arguments.branch = "1.43.0-wmf.5"
+        """Test getting versions from command argument."""
+        assert app._get_branches() == [VERSION]
 
-        branches = app._get_branches()
-        assert branches == ["1.43.0-wmf.5"]
-
-    def test_get_branches_from_wikiversions(self, app):
-        """Test getting versions from wikiversions.json returns plain version strings."""
-        app.arguments = MagicMock()
+    def test_get_branches_from_active_versions(self, app):
+        """Test getting versions from the active staged versions."""
         app.arguments.branch = None
+        assert app._get_branches() == [VERSION]
+        app.active_wikiversions.assert_called_once_with("stage")
 
-        branches = app._get_branches()
-        assert set(branches) == {"1.43.0-wmf.5", "1.43.0-wmf.6"}
-
-    def test_apply_patches_for_version(self, app):
-        """Test applying patches for a version calls scap_check_call correctly."""
-        app._apply_patches_for_version("1.43.0-wmf.5")
-
-        app.scap_check_call.assert_called_once_with(
-            ["apply-patches", "--train", "1.43.0-wmf.5", "--abort-git-am-on-fail"]
+    def test_get_staging_repo_dir(self, app, dirs):
+        assert app._get_staging_repo_dir(VERSION, "core") == str(dirs["core"])
+        assert app._get_staging_repo_dir(VERSION, "skins/Vector") == os.path.join(
+            str(dirs["core"]), "skins/Vector"
         )
 
-    def test_run_sync(self, app):
-        """Test running sync command calls scap_check_call correctly."""
-        app._run_sync()
-
-        app.scap_check_call.assert_called_once()
-        cmd = app.scap_check_call.call_args[0][0]
-        assert "sync-world" in cmd
-        assert "--pause-after-testserver-sync" in cmd
-
-    @patch("scap.security_deploy.gitcmd")
-    @patch("scap.security_deploy.check_git_config")
-    def test_main_full_workflow(
-        self, mock_check_git, mock_gitcmd, app, sample_patch, tmp_path
-    ):
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_full_workflow(self, mock_lint, app, dirs, sample_patch):
         """Test the full workflow of deploying a patch."""
-        app.arguments = MagicMock()
         app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = "1.43.0-wmf.5"
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
 
-        exit_code = app.main()
+        assert app.main() == 0
 
-        assert exit_code == 0
-        assert app.input_line.called
-        assert app.announce.called
-        assert "T12345" in str(app.announce.call_args)
+        # The patch is applied to the staged code
+        assert run_git(dirs["core"], "rev-parse", "HEAD") != core_head_before
+        assert "htmlspecialchars" in (dirs["core"] / "includes/Example.php").read_text()
+
+        # The patch is committed to the patches repository
+        assert os.path.exists(self.staged_patch_path(app))
+        assert patches_module.git_is_clean(str(dirs["patches"]))
+        log = run_git(dirs["patches"], "log", "--oneline", "-1")
+        assert f"Add patch for T12345 on version {VERSION}" in log
+
+        # The changed PHP file is linted
+        linted_files = mock_lint.call_args[0][1]
+        assert [os.path.normpath(f) for f in linted_files] == [
+            str(dirs["core"] / "includes" / "Example.php")
+        ]
+
+        # sync-world gets a log message and makes the announcement
+        app.prompt_for_approval_or_exit.assert_called_once()
+        app.lock_mediawiki_staging.assert_called_once()
+        sync_calls = self.sync_calls(app)
+        assert len(sync_calls) == 1
+        sync_cmd = sync_calls[0][0][0]
+        assert "--pause-after-testserver-sync" in sync_cmd
+        assert sync_cmd[-1] == "Security patch T12345 deployed for T12345"
+        assert not app.announce.called
+
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_same_patch_twice_aborts(self, mock_lint, app, dirs, sample_patch):
+        """Test that a patch that is already applied does not get deployed again."""
+        app.arguments.patch = sample_patch
+        app.main()
+        patches_head = run_git(dirs["patches"], "rev-parse", "HEAD")
+        app.scap_check_call.reset_mock()
+
+        with pytest.raises(SystemExit) as excinfo:
+            app.main()
+
+        assert "Made no change" in str(excinfo.value)
+        assert not os.path.exists(self.staged_patch_path(app, "02-T12345.patch"))
+        assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
+        assert patches_module.git_is_clean(str(dirs["patches"]))
+        assert not self.sync_calls(app)
+
+    def test_main_apply_failure_removes_copy(self, app, dirs, tmp_path):
+        """Test that a patch that does not apply is removed and not committed."""
+        bad_patch = tmp_path / "bad.patch"
+        bad_patch.write_text(create_sample_patch(files=["includes/Example.php"]))
+        app.arguments.patch = str(bad_patch)
+        patches_head = run_git(dirs["patches"], "rev-parse", "HEAD")
+
+        with pytest.raises(SystemExit) as excinfo:
+            app.main()
+
+        assert "Failed to apply patches" in str(excinfo.value)
+        assert not os.path.exists(self.staged_patch_path(app))
+        assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
+        assert patches_module.git_is_clean(str(dirs["patches"]))
+        assert patches_module.git_is_clean(str(dirs["core"]))
+        assert not self.sync_calls(app)
+
+    def test_main_lint_failure_resets_staging(self, app, dirs, sample_patch):
+        """Test that a lint failure puts back the staged code and removes the copy."""
+        app.arguments.patch = sample_patch
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+
+        with patch(
+            "scap.patches.lint.check_valid_syntax",
+            side_effect=SystemExit("php lint failed"),
+        ):
+            with pytest.raises(SystemExit) as excinfo:
+                app.main()
+
+        assert "php lint failed" in str(excinfo.value)
+        assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
+        assert not os.path.exists(self.staged_patch_path(app))
+        assert patches_module.git_is_clean(str(dirs["patches"]))
+        assert not self.sync_calls(app)
+
+    def test_main_missing_staging_dir_aborts(self, app, sample_patch):
+        """Test that a repository that is not in the staged code stops the command."""
+        app.arguments.patch = sample_patch
+        app.arguments.repo = "extensions/DoesNotExist"
+
+        with pytest.raises(SystemExit) as excinfo:
+            app.main()
+
+        assert "Directory not found" in str(excinfo.value)
+        assert not app.scap_check_call.called
+        assert not os.path.exists(
+            os.path.join(app.config["patch_path"], VERSION, "extensions")
+        )
 
     def test_main_no_ticket_in_patch(self, app, tmp_path):
         """Test that main exits if no "Bug:" trailer is found in patch."""
         patch_file = tmp_path / "no_ticket.patch"
         patch_file.write_text(create_sample_patch(with_ticket=False))
-
-        app.arguments = MagicMock()
         app.arguments.patch = str(patch_file)
 
         with pytest.raises(SystemExit) as excinfo:
@@ -310,7 +404,6 @@ class TestDeploySecurityPatchCommand:
 
     def test_main_patch_not_found(self, app):
         """Test that main exits if patch file doesn't exist."""
-        app.arguments = MagicMock()
         app.arguments.patch = "/nonexistent/patch.patch"
 
         with pytest.raises(SystemExit) as excinfo:
@@ -318,141 +411,38 @@ class TestDeploySecurityPatchCommand:
 
         assert "not found" in str(excinfo.value)
 
-    @patch("scap.security_deploy.gitcmd")
-    @patch("scap.security_deploy.check_git_config")
-    def test_main_creates_version_directory(
-        self, mock_check_git, mock_gitcmd, app, sample_patch
-    ):
-        """Test that main creates the <version>/<repo> directory structure."""
-        app.arguments = MagicMock()
+    def test_main_aborts_on_dirty_patches_repo(self, app, dirs, sample_patch):
+        """Test that main aborts if the patches repository has uncommitted changes."""
         app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = "1.43.0-wmf.5"
+        (dirs["patches"] / "dirty.patch").write_text("dirty\n")
 
-        app.main()
-
-        expected_patch = os.path.join(
-            app.config["patch_path"], "1.43.0-wmf.5", "core", "01-T12345.patch"
-        )
-        assert os.path.exists(expected_patch)
-
-    def test_main_aborts_on_dirty_git(self, app, sample_patch):
-        """Test that main aborts if patches directory has uncommitted changes."""
-        app.arguments = MagicMock()
-        app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = "1.43.0-wmf.5"
-
-        patches_dir = os.path.join(app.config["patch_path"], "1.43.0-wmf.5", "core")
-        os.makedirs(patches_dir)
-        open(os.path.join(patches_dir, "dirty.patch"), "w").close()
-
-        with patch("scap.security_deploy.git_is_clean", return_value=False):
-            with pytest.raises(SystemExit) as excinfo:
-                app.main()
-
-        assert "uncommitted changes" in str(excinfo.value)
-
-    @patch("scap.security_deploy.gitcmd")
-    @patch("scap.security_deploy.check_git_config")
-    def test_main_stops_when_apply_patches_fails(
-        self, mock_check_git, mock_gitcmd, app, sample_patch
-    ):
-        """Test that a failure of apply-patches stops the command before sync."""
-        app.arguments = MagicMock()
-        app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = "1.43.0-wmf.5"
-        app.scap_check_call.side_effect = subprocess.CalledProcessError(
-            1, ["scap", "apply-patches"]
-        )
-
-        with pytest.raises(subprocess.CalledProcessError):
+        with pytest.raises(SystemExit) as excinfo:
             app.main()
 
-        app.scap_check_call.assert_called_once_with(
-            ["apply-patches", "--train", "1.43.0-wmf.5", "--abort-git-am-on-fail"]
-        )
-        assert not app.input_line.called
-        assert not app.announce.called
-
-    @patch("scap.security_deploy.gitcmd")
-    @patch("scap.security_deploy.check_git_config")
-    def test_main_stops_at_first_failing_version(
-        self, mock_check_git, mock_gitcmd, app, sample_patch
-    ):
-        """Test that a failure for one version stops work on the other versions."""
-        app.arguments = MagicMock()
-        app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = None
-        app.scap_check_call.side_effect = subprocess.CalledProcessError(
-            1, ["scap", "apply-patches"]
-        )
-
-        with pytest.raises(subprocess.CalledProcessError):
-            app.main()
-
-        # Only the first of the two active versions is attempted.
-        assert app.scap_check_call.call_count == 1
-
-    @patch("scap.security_deploy.check_git_config")
-    def test_main_aborts_when_commit_fails(self, mock_check_git, app, sample_patch):
-        """Test that main aborts if the patch cannot be committed."""
-        app.arguments = MagicMock()
-        app.arguments.patch = sample_patch
-        app.arguments.repo = "core"
-        app.arguments.branch = "1.43.0-wmf.5"
-
-        with patch(
-            "scap.security_deploy.gitcmd",
-            side_effect=FailedCommand("git", 1, "", "nothing to commit"),
-        ):
-            with pytest.raises(SystemExit) as excinfo:
-                app.main()
-
-        assert "Failed to commit patch" in str(excinfo.value)
+        assert "git is not clean" in str(excinfo.value)
         assert not app.scap_check_call.called
 
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_sync_declined(self, mock_lint, app, sample_patch):
+        """Test that sync-world does not run if the user does not approve."""
+        app.arguments.patch = sample_patch
+        app.prompt_for_approval_or_exit.side_effect = SystemExit(0)
 
-class TestIntegration:
-    """Integration tests that use real git operations."""
+        with pytest.raises(SystemExit):
+            app.main()
 
-    def test_full_patch_workflow(self, tmp_path):
-        """Test complete patch deployment workflow with real git."""
-        patches_base = tmp_path / "patches"
-        patches_base.mkdir()
-        init_git_repo(patches_base)
+        assert not self.sync_calls(app)
 
-        version_dir = patches_base / "1.43.0-wmf.5" / "core"
-        version_dir.mkdir(parents=True)
-
-        patch_file = tmp_path / "test.patch"
-        patch_file.write_text(create_sample_patch(with_ticket=True))
-
-        patch_num = security_deploy.get_next_patch_number(str(version_dir))
-        new_patch = version_dir / f"{patch_num}-T12345.patch"
-        shutil.copy2(patch_file, new_patch)
-        os.chmod(new_patch, 0o644)
-
-        subprocess.run(
-            ["git", "add", str(new_patch.relative_to(patches_base))],
-            cwd=patches_base,
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "Add patch for T12345"],
-            cwd=patches_base,
-            check=True,
-            capture_output=True,
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_aborts_when_commit_fails(self, mock_lint, app, sample_patch):
+        """Test that main aborts if the patch cannot be committed."""
+        app.arguments.patch = sample_patch
+        app._gitcmd = MagicMock(
+            side_effect=FailedCommand("git", 1, "", "nothing to commit")
         )
 
-        assert new_patch.exists()
-        result = subprocess.run(
-            ["git", "log", "--oneline"],
-            cwd=patches_base,
-            capture_output=True,
-            text=True,
-        )
-        assert "T12345" in result.stdout
+        with pytest.raises(SystemExit) as excinfo:
+            app.main()
+
+        assert "Failed to commit patch" in str(excinfo.value)
+        assert not self.sync_calls(app)

@@ -6,12 +6,14 @@ import filecmp
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import timedelta, datetime
+from pathlib import Path
 from typing import Iterator, Optional
 
-from scap import cli, utils, git
+from scap import cli, utils, git, lint
 from scap.phorge_conduit import PhorgeConduit
 from scap.runcmd import gitcmd, FailedCommand
 from scap.utils import BRANCH_RE
@@ -830,6 +832,288 @@ class RemovePatch(PatchOperationBase):
                 base_message += f"\n  - {patch}"
 
         return base_message
+
+
+def get_tickets_from_content(content: str) -> list[str]:
+    """Extract ticket numbers from the "Bug:" lines of the patch commit message."""
+    # Only look in the part before the first diff
+    commit_msg = re.split(r"^diff --git", content, flags=re.M)[0]
+    # Only accept "Bug:" trailers. A task number in the body of the message can
+    # be a reference to different work.
+    return re.findall(r"^Bug: (T\d+)[ \t]*$", commit_msg, flags=re.M)
+
+
+def fix_subject_line(patch_path: str) -> None:
+    """Ensure patch subject line has SECURITY: prefix using regex substitution."""
+    path = Path(patch_path)
+    content = path.read_text()
+
+    # Matches 'Subject: [PATCH] ...' and captures the actual subject
+    pattern = r"(Subject: \[PATCH\] )(.*)"
+    match = re.search(pattern, content)
+    if not match:
+        return
+
+    _, subject = match.groups()
+    new_subject = subject
+
+    if subject.startswith("[SECURITY] "):
+        new_subject = "SECURITY: " + subject[len("[SECURITY] ") :]
+    elif "SECURITY" not in subject:
+        new_subject = "SECURITY: " + subject
+
+    if new_subject != subject:
+        # Use a function as the replacement. A replacement string gets escape
+        # processing, and a backslash in the subject causes an error.
+        path.write_text(
+            re.sub(pattern, lambda m: m.group(1) + new_subject, content, count=1)
+        )
+
+
+def get_next_patch_number(patches_dir: str) -> str:
+    """Get the next available zero-padded patch number."""
+    p = Path(patches_dir)
+    if not p.exists():
+        return "01"
+
+    # Find all files starting with two digits followed by a dash
+    patch_files = [f.name for f in p.glob("[0-9][0-9]-*.patch")]
+    if not patch_files:
+        return "01"
+
+    last_num = max(int(f.split("-")[0]) for f in patch_files)
+    return str(last_num + 1).zfill(2)
+
+
+# The patch directories that apply-patches reads (see SecurityPatches._populate)
+SECURITY_PATCH_REPO_RE = re.compile(r"^(core|vendor|(extensions|skins)/[^/]+)$")
+
+
+@cli.command(
+    "deploy-security-patch",
+    help="Add a security patch to the patches repository, apply it and deploy it",
+    primary_deploy_server_only=True,
+    require_tty_multiplexer=True,
+)
+class DeploySecurityPatch(PatchOperationBase):
+    """
+    Add a security patch to the patches repository, apply it and deploy it
+
+    For each selected version, this command copies the patch file into the
+    patches directory and applies all of the security patches of that version
+    to the staged MediaWiki code. If the new patch applies, changes the staged
+    code and passes the PHP lint, the command commits it to the patches
+    repository. If not, the command removes the copy and stops. When all
+    versions are done, the command asks for approval and deploys the code with
+    sync-world.
+
+    Use --repo to select the repository and --branch to select one version.
+    If you do not give --repo, the command asks for the repository. If you do
+    not give --branch, the command uses all of the active versions.
+
+    The patches directory is /srv/patches. To use a different directory,
+    add -Dpatch_path:/somewhere to the command line.
+
+    Example usage:
+    scap deploy-security-patch --repo core /home/jdoe/T123456.patch
+
+    scap deploy-security-patch --repo extensions/WikiLambda \\
+        --branch 1.42.0-wmf.20 /home/jdoe/T123456.patch
+    """
+
+    @cli.argument("patch", help="Path to the patch file to deploy")
+    @cli.argument(
+        "--repo",
+        help="Repository name (core, vendor, extensions/<name> or skins/<name>)",
+        default=None,
+    )
+    @cli.argument(
+        "--branch",
+        help="Specific branch to apply to (e.g., 1.43.0-wmf.5). Defaults to all active branches.",
+        default=None,
+        type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
+    )
+    def main(self, *extra_args):
+        patch_path = os.path.abspath(self.arguments.patch)
+        if not os.path.exists(patch_path):
+            utils.abort(f"Patch file not found: {patch_path}")
+
+        tickets = get_tickets_from_content(Path(patch_path).read_text())
+        if not tickets:
+            utils.abort('No "Bug: T#####" line found in patch, exiting')
+
+        primary_ticket = tickets[0]
+        self.get_logger().info(f'Found ticket(s): {", ".join(tickets)}')
+
+        fix_subject_line(patch_path)
+
+        repo = self._get_repository()
+
+        versions = self._get_branches()
+        if not versions:
+            utils.abort("No branches selected")
+
+        # Make sure that each staged checkout exists before any change occurs
+        for version in versions:
+            staging_repo_dir = self._get_staging_repo_dir(version, repo)
+            if not os.path.isdir(staging_repo_dir):
+                utils.abort(f"Directory not found: {staging_repo_dir}")
+
+        self.get_logger().info(f'Will apply patch to versions: {", ".join(versions)}')
+
+        # Do not hold the lock during sync-world, because sync-world gets the
+        # same lock.
+        with self.lock_mediawiki_staging(reason="Deploying security patches"):
+            self.setup_patch_environment()
+            for version in versions:
+                self._add_patch_for_version(patch_path, primary_ticket, version, repo)
+
+        self.prompt_for_approval_or_exit(
+            "Patches are applied and linted. Continue with sync?",
+            "Sync cancelled. The patches are in the staging directory but are not deployed.",
+        )
+
+        self.scap_check_call(
+            [
+                "sync-world",
+                "--pause-after-testserver-sync",
+                f'Security patch {primary_ticket} deployed for {", ".join(tickets)}',
+            ]
+        )
+        return 0
+
+    def _get_repository(self) -> str:
+        """Determine which repository to apply patch to.
+
+        Returns:
+            Repository name (e.g., 'core', 'extensions/VisualEditor', 'skins/Vector')
+        """
+        if self.arguments.repo:
+            repo = self.arguments.repo
+        else:
+            repo = self._prompt_for_repository()
+
+        if not SECURITY_PATCH_REPO_RE.match(repo):
+            utils.abort(
+                f'Repository "{repo}" is not valid. Use core, vendor, '
+                "extensions/<name> or skins/<name>."
+            )
+        return repo
+
+    def _prompt_for_repository(self) -> str:
+        choice = self.prompt_choices(
+            "Repository type?",
+            {"core": "c", "extension": "e", "skin": "s"},
+            "c",
+        )
+
+        if choice == "c":
+            return "core"
+
+        if choice == "e":
+            name = self.input_line("Extension name: ").strip()
+            if not name:
+                utils.abort("No extension name supplied")
+            return f"extensions/{name}"
+
+        name = self.input_line("Skin name: ").strip()
+        if not name:
+            utils.abort("No skin name supplied")
+        return f"skins/{name}"
+
+    def _get_branches(self) -> list[str]:
+        """Determine which versions to apply patch to.
+
+        Returns:
+            List of version strings (e.g., ['1.43.0-wmf.5', '1.43.0-wmf.6'])
+        """
+        if self.arguments.branch:
+            return [self.arguments.branch]
+
+        return self.active_wikiversions("stage")
+
+    def _get_staging_repo_dir(self, version: str, repo: str) -> str:
+        """Get the staged checkout that the patches of `repo` apply to."""
+        version_dir = os.path.join(self.config["stage_dir"], f"php-{version}")
+        if repo == "core":
+            return version_dir
+        return os.path.join(version_dir, repo)
+
+    def _add_patch_for_version(
+        self, patch_path: str, primary_ticket: str, version: str, repo: str
+    ) -> None:
+        """Copy the patch for one version, apply it, lint it and commit it.
+
+        If a step before the commit fails, remove the copy of the patch and
+        put the staged code back to its initial state.
+        """
+        patches_dir = os.path.join(self.config["patch_path"], version, repo)
+        os.makedirs(patches_dir, exist_ok=True)
+
+        patch_number = get_next_patch_number(patches_dir)
+        new_patch_path = os.path.join(
+            patches_dir, f"{patch_number}-{primary_ticket}.patch"
+        )
+
+        # Use copyfile and not copy2. The copy must not keep the file mode of
+        # the source file, because all users must be able to read the copy.
+        shutil.copyfile(patch_path, new_patch_path)
+        self.get_logger().info(f"Copied patch to {new_patch_path}")
+
+        staging_repo_dir = self._get_staging_repo_dir(version, repo)
+        head_before_apply = gitcmd("rev-parse", "HEAD", cwd=staging_repo_dir).strip()
+
+        self.get_logger().info(f"Applying patches for {version}...")
+        try:
+            self.scap_check_call(
+                ["apply-patches", "--train", version, "--abort-git-am-on-fail"]
+            )
+        except subprocess.CalledProcessError:
+            os.remove(new_patch_path)
+            utils.abort(
+                f"Failed to apply patches for {version}. Removed {new_patch_path}."
+            )
+
+        head_after_apply = gitcmd("rev-parse", "HEAD", cwd=staging_repo_dir).strip()
+        if head_after_apply == head_before_apply:
+            os.remove(new_patch_path)
+            utils.abort(
+                f"Made no change to {staging_repo_dir}, please check to see if the "
+                f"patch is already applied. Removed {new_patch_path}."
+            )
+
+        try:
+            self._lint_patched_files(new_patch_path, staging_repo_dir)
+        except BaseException:
+            gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
+            os.remove(new_patch_path)
+            self.get_logger().error(
+                f"Reset {staging_repo_dir} to {head_before_apply} and removed {new_patch_path}."
+            )
+            raise
+
+        commit_msg = f"Add patch for {primary_ticket} on version {version}"
+        try:
+            self._gitcmd(
+                "add", os.path.relpath(new_patch_path, self.config["patch_path"])
+            )
+            self._gitcmd("commit", "-m", commit_msg)
+        except FailedCommand as e:
+            utils.abort(f"Failed to commit patch: {e}")
+        self.get_logger().info(f"Committed patch to git: {commit_msg}")
+
+    def _lint_patched_files(self, patch_path: str, staging_repo_dir: str) -> None:
+        """Check the PHP syntax of the files that the patch changes.
+
+        Raises SystemExit if the lint fails.
+        """
+        php_files = [
+            filename
+            for filename in Patch(patch_path, ".")._affected_files(staging_repo_dir)
+            if filename.endswith((".php", ".inc")) and os.path.exists(filename)
+        ]
+        if php_files:
+            lint.check_valid_syntax(self, php_files, utils.cpus_for_jobs())
 
 
 def update_next_patches(patches_dir: str, logger, dry_run: bool = False) -> list[str]:

@@ -54,7 +54,7 @@ from scap.deploy_service import DeployService
 from scap.install_world import InstallWorld
 from scap.kubernetes_cli import BuildImages, CleanImages
 from scap.mwscript import Mwscript, Mwshell
-from scap.patches import ApplyPatches, UpdatePatch, RemovePatch
+from scap.patches import ApplyPatches, UpdatePatch, RemovePatch, DeploySecurityPatch
 from scap.php_fpm_restart import PhpRpmRestartCmd
 from scap.prep import CheckoutMediaWiki
 from scap.rollback import Rollback
@@ -66,6 +66,5 @@ from scap.test import TestBackport, TestProgress
 from scap.train import Train
 from scap.updateinterwikicache import UpdateInterwikiCache
 from scap.updatewikiversions import UpdateWikiversions
-from scap.security_deploy import DeploySecurityPatch
 
 assert sys.version_info > (3,)
