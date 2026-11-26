@@ -945,8 +945,6 @@ class DeploySecurityPatch(PatchOperationBase):
         primary_ticket = tickets[0]
         self.get_logger().info(f'Found ticket(s): {", ".join(tickets)}')
 
-        fix_subject_line(patch_path)
-
         repo = self._get_repository()
 
         versions = self._get_branches()
@@ -958,6 +956,8 @@ class DeploySecurityPatch(PatchOperationBase):
             staging_repo_dir = self._get_staging_repo_dir(version, repo)
             if not os.path.isdir(staging_repo_dir):
                 utils.abort(f"Directory not found: {staging_repo_dir}")
+
+        fix_subject_line(patch_path)
 
         self.get_logger().info(f'Will apply patch to versions: {", ".join(versions)}')
 
@@ -1085,10 +1085,8 @@ class DeploySecurityPatch(PatchOperationBase):
         try:
             self._lint_patched_files(new_patch_path, staging_repo_dir)
         except BaseException:
-            gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
-            os.remove(new_patch_path)
-            self.get_logger().error(
-                f"Reset {staging_repo_dir} to {head_before_apply} and removed {new_patch_path}."
+            self._undo_patch_for_version(
+                new_patch_path, staging_repo_dir, head_before_apply
             )
             raise
 
@@ -1099,8 +1097,33 @@ class DeploySecurityPatch(PatchOperationBase):
             )
             self._gitcmd("commit", "-m", commit_msg)
         except FailedCommand as e:
+            # Log the error first. If the undo also fails, its error replaces
+            # this error.
+            self.get_logger().error(f"Failed to commit patch: {e}")
+            self._undo_patch_for_version(
+                new_patch_path, staging_repo_dir, head_before_apply
+            )
             utils.abort(f"Failed to commit patch: {e}")
         self.get_logger().info(f"Committed patch to git: {commit_msg}")
+
+    def _undo_patch_for_version(
+        self, new_patch_path: str, staging_repo_dir: str, head_before_apply: str
+    ) -> None:
+        """Put the staged code back to its initial state and remove the copy."""
+        gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
+        # Remove the copy from the index, because "git add" can occur before
+        # the failure. This command has no effect on a file that is not added.
+        self._gitcmd(
+            "reset",
+            "-q",
+            "HEAD",
+            "--",
+            os.path.relpath(new_patch_path, self.config["patch_path"]),
+        )
+        os.remove(new_patch_path)
+        self.get_logger().error(
+            f"Reset {staging_repo_dir} to {head_before_apply} and removed {new_patch_path}."
+        )
 
     def _lint_patched_files(self, patch_path: str, staging_repo_dir: str) -> None:
         """Check the PHP syntax of the files that the patch changes.

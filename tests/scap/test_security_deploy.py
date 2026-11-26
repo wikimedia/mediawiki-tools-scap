@@ -8,7 +8,6 @@ import pytest
 from unittest.mock import patch, MagicMock
 
 from scap import patches as patches_module
-from scap.runcmd import FailedCommand
 
 VERSION = "1.43.0-wmf.5"
 
@@ -315,7 +314,7 @@ class TestDeploySecurityPatchCommand:
             str(dirs["core"] / "includes" / "Example.php")
         ]
 
-        # sync-world gets a log message and makes the announcement
+        # sync-world gets the log message. The command itself does not announce.
         app.prompt_for_approval_or_exit.assert_called_once()
         app.lock_mediawiki_staging.assert_called_once()
         sync_calls = self.sync_calls(app)
@@ -434,15 +433,26 @@ class TestDeploySecurityPatchCommand:
         assert not self.sync_calls(app)
 
     @patch("scap.patches.lint.check_valid_syntax")
-    def test_main_aborts_when_commit_fails(self, mock_lint, app, sample_patch):
-        """Test that main aborts if the patch cannot be committed."""
+    def test_main_commit_failure_resets_staging(
+        self, mock_lint, app, dirs, sample_patch
+    ):
+        """Test that a commit failure puts back the staged code and removes the copy."""
         app.arguments.patch = sample_patch
-        app._gitcmd = MagicMock(
-            side_effect=FailedCommand("git", 1, "", "nothing to commit")
-        )
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+        patches_head = run_git(dirs["patches"], "rev-parse", "HEAD")
+
+        # Make "git commit" fail in the patches repository
+        hook = dirs["patches"] / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
 
         with pytest.raises(SystemExit) as excinfo:
             app.main()
 
         assert "Failed to commit patch" in str(excinfo.value)
+        assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
+        assert patches_module.git_is_clean(str(dirs["core"]))
+        assert not os.path.exists(self.staged_patch_path(app))
+        assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
+        assert patches_module.git_is_clean(str(dirs["patches"]))
         assert not self.sync_calls(app)
