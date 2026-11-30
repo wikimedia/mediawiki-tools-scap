@@ -177,7 +177,7 @@ class SpiderpigOTP(cli.Application):
                 offset = 1
                 time_remaining += totp.interval
 
-            otp = totp.at(now, offset)
+            otp = totp.at(now, counter_offset=offset)
 
             if self.arguments.quiet:
                 print(otp)
