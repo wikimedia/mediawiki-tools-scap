@@ -51,7 +51,7 @@ from scap.spiderpig.api import (
     set_error_note,
     start_deploy_service,
 )
-from scap import kubernetes
+from scap import cli, kubernetes
 from scap.deploy_service import Catalog, load_cluster_groups, load_service_catalog
 from scap.spiderpig.events import Broadcaster
 import scap.logstash_poller as logstash_poller
@@ -1439,6 +1439,35 @@ def api_db_file(tmpdir, job_engine):
 def test_db_sessions_of_the_apiserver_share_one_engine(api_db_file):
     with _get_db_session() as first, _get_db_session() as second:
         assert first.get_bind() is second.get_bind()
+
+
+@pytest.mark.parametrize(
+    "seconds_into_window,next_window,expires_in",
+    [(10, False, 20), (28, True, 32)],
+)
+def test_otp_moves_to_the_next_password_near_the_end_of_a_window(
+    seconds_into_window, next_window, expires_in, api_db_file, job_session, capsys
+):
+    seed = pyotp.random_base32()
+    User.add(job_session, "bruce", seed)
+    window_start = 1_800_000_000
+    app = cli.Application.factory(["spiderpig-otp"])
+
+    with (
+        unittest.mock.patch.object(app, "spiderpig_dbfile", return_value=api_db_file),
+        unittest.mock.patch.object(scap.spiderpig.api, "datetime") as datetime,
+        unittest.mock.patch.object(scap.utils, "get_username", return_value="bruce"),
+    ):
+        datetime.now.return_value.timestamp.return_value = (
+            window_start + seconds_into_window
+        )
+        app.main()
+
+    otp = pyotp.TOTP(seed, interval=30).at(window_start + 30 * next_window)
+    assert capsys.readouterr().out.splitlines() == [
+        "Login: bruce",
+        f"Password: {otp}  (Expires in {expires_in} seconds)",
+    ]
 
 
 def _dependencies(dependant):
