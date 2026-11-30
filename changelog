@@ -1,3 +1,9 @@
+scap (4.315.1)
+
+  * spiderpig: Pass the OTP counter offset by keyword
+
+ -- Ahmon Dancy <adancy@wikimedia.org>  Mon, 30 Nov 2026 13:15:03 -0800
+
 scap (4.315.0)
 
   * deploy-service: Deploy one release of a service
