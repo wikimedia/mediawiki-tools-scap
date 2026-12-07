@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+from collections import defaultdict
 from datetime import timedelta, datetime
 from typing import Iterator, Optional
 
@@ -30,6 +31,8 @@ KNOWN_RESULTS = {
     GIT_NOT_CLEAN: "GIT NOT CLEAN",
     ERROR: "ERROR",
 }
+
+NUMBERED_PATCH_NAME_RE = r"(\d+)-(T\d+\.patch)"
 
 
 @cli.command(
@@ -433,7 +436,7 @@ class PatchOperationBase(cli.Application):
         """Parse a patch path and extract version, module, and patch name."""
         patch_info_re = (
             rf"{self.config['patch_path']}/(?P<version>[^/]+)/(?P<module>.+)"
-            r"/(?P<patch_name>\d+-T\d+\.patch)$"
+            rf"/(?P<patch_name>{NUMBERED_PATCH_NAME_RE})$"
         )
         match = re.match(patch_info_re, patch_path)
         if not match:
@@ -948,6 +951,7 @@ def finalize_next_patches(next_patches_dir: str, logger, dry_run: bool = False):
         utils.abort(f"git is not clean: {next_patches_dir}")
 
     patches = SecurityPatches(next_patches_dir)
+    finalized_patch_paths = []
     for patch in patches:
         patch_path = patch.path()
         if patch_path.endswith(".dropped"):
@@ -956,19 +960,63 @@ def finalize_next_patches(next_patches_dir: str, logger, dry_run: bool = False):
             else:
                 logger.info(f"Removing {patch_path}")
                 gitcmd("rm", patch_path, cwd=next_patches_dir)
-        if patch_path.endswith(".updated"):
+        elif patch_path.endswith(".updated"):
             new_path = patch_path[: -len(".updated")]
             if dry_run:
                 logger.info(f"Would rename {patch_path} to {new_path}")
             else:
                 logger.info(f"Renaming {patch_path} to {new_path}")
                 gitcmd("mv", patch_path, new_path, cwd=next_patches_dir)
+            finalized_patch_paths.append(new_path)
+        else:
+            finalized_patch_paths.append(patch_path)
+
+    renumber_patches(finalized_patch_paths, next_patches_dir, logger, dry_run)
 
     if not git_is_clean(next_patches_dir):
         git.set_env_vars_for_user()
         gitcmd("commit", "-m", "Finalized next patches", cwd=next_patches_dir)
 
     logger.info(f"Done finalizing {next_patches_dir}")
+
+
+def renumber_patches(
+    patch_paths: list[str], patches_dir: str, logger, dry_run: bool = False
+):
+    """
+    Renames patches with `git mv` so that the patches in each directory are
+    numbered sequentially starting at 01. A directory starting off with
+    03-T1.patch, 03-T2.patch and 05-T3.patch would end up with 01-T1.patch,
+    02-T2.patch and 03-T3.patch.
+    Files without a number are left alone.
+    """
+    patches_by_dir = defaultdict(list)
+    for patch_path in patch_paths:
+        m = re.fullmatch(NUMBERED_PATCH_NAME_RE, os.path.basename(patch_path))
+        if m:
+            patches_by_dir[os.path.dirname(patch_path)].append(
+                (int(m[1]), m[2], patch_path)
+            )
+
+    renames = []
+    for dirname, patches in patches_by_dir.items():
+        for new_number, (_, name, patch_path) in enumerate(sorted(patches), start=1):
+            new_path = os.path.join(dirname, f"{new_number:02d}-{name}")
+            if new_path != patch_path:
+                renames.append((patch_path, new_path))
+
+    if dry_run:
+        for patch_path, new_path in renames:
+            logger.info(f"Would renumber {patch_path} to {new_path}")
+        return
+
+    # A new name can belong to a patch that has not moved yet: with 01-T1,
+    # 01-T5 and 02-T5, 01-T5 becomes 02-T5 before 02-T5 becomes 03-T5.
+    for patch_path, new_path in renames:
+        logger.info(f"Renumbering {patch_path} to {new_path}")
+        gitcmd("mv", patch_path, f"{new_path}.renumbering", cwd=patches_dir)
+    for _, new_path in renames:
+        gitcmd("mv", f"{new_path}.renumbering", new_path, cwd=patches_dir)
 
 
 @cli.command("update-next-patches", primary_deploy_server_only=True)
@@ -997,7 +1045,8 @@ class FinalizeNextPatches(cli.Application):
     Finalize "next" patches
 
     Finalize "next" patches by deleting .dropped patches and removing the
-    .updated suffix from patch files.
+    .updated suffix from patch files. Then the patches in each directory are
+    renumbered from 01 to close gaps left by dropped patches.
     """
 
     @cli.argument(

@@ -1671,6 +1671,176 @@ class TestFinalizeNextPatches:
                 str(patches_dir / "next"), finalize_app.get_logger(), False
             )
 
+    @pytest.fixture
+    def next_patches_with_gaps(self, tmp_path):
+        """
+        A patches repo whose next/core holds a dropped 01, a plain 02 and an
+        updated 03.
+        """
+        patches_dir = tmp_path / "patches"
+        core_dir = patches_dir / "next" / "core"
+        core_dir.mkdir(parents=True)
+        init_git_repo(patches_dir)
+        (core_dir / "01-T1.patch.dropped").write_text(create_patch_content("one"))
+        (core_dir / "02-T2.patch").write_text(create_patch_content("two"))
+        (core_dir / "03-T3.patch.updated").write_text(create_patch_content("three"))
+        create_git_commit(patches_dir, "Initial patches")
+        return patches_dir
+
+    def test_finalize_next_patches_renumbers(self, next_patches_with_gaps):
+        next_dir = next_patches_with_gaps / "next"
+
+        patches_module.finalize_next_patches(str(next_dir), MagicMock())
+
+        assert sorted(os.listdir(next_dir / "core")) == ["01-T2.patch", "02-T3.patch"]
+        assert (next_dir / "core" / "02-T3.patch").read_text() == create_patch_content(
+            "three"
+        )
+        assert patches_module.git_is_clean(str(next_patches_with_gaps))
+        commit_count = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD"],
+            cwd=next_patches_with_gaps,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert commit_count == "2"
+
+    def test_finalize_next_patches_renumbers_shared_number(self, tmp_path):
+        patches_dir = tmp_path / "patches"
+        core_dir = patches_dir / "next" / "core"
+        core_dir.mkdir(parents=True)
+        init_git_repo(patches_dir)
+        # 01-T5.patch moves to 02-T5.patch while 02-T5.patch is still there.
+        for name in ["01-T1.patch", "01-T5.patch", "02-T5.patch"]:
+            (core_dir / name).write_text(create_patch_content(name))
+        create_git_commit(patches_dir, "Initial patches")
+
+        patches_module.finalize_next_patches(str(patches_dir / "next"), MagicMock())
+
+        assert {
+            name: (core_dir / name).read_text() for name in os.listdir(core_dir)
+        } == {
+            "01-T1.patch": create_patch_content("01-T1.patch"),
+            "02-T5.patch": create_patch_content("01-T5.patch"),
+            "03-T5.patch": create_patch_content("02-T5.patch"),
+        }
+        assert patches_module.git_is_clean(str(patches_dir))
+
+    def test_finalize_next_patches_dry_run_renumbers_nothing(
+        self, next_patches_with_gaps
+    ):
+        next_dir = next_patches_with_gaps / "next"
+        logger = MagicMock()
+
+        patches_module.finalize_next_patches(str(next_dir), logger, dry_run=True)
+
+        assert sorted(os.listdir(next_dir / "core")) == [
+            "01-T1.patch.dropped",
+            "02-T2.patch",
+            "03-T3.patch.updated",
+        ]
+        logged_messages = [c.args[0] for c in logger.info.call_args_list]
+        assert (
+            f"Would renumber {next_dir}/core/02-T2.patch to {next_dir}/core/01-T2.patch"
+            in logged_messages
+        )
+        assert (
+            f"Would renumber {next_dir}/core/03-T3.patch to {next_dir}/core/02-T3.patch"
+            in logged_messages
+        )
+
+
+def renamed_patches(patch_paths) -> list[tuple[str, str]]:
+    """
+    Returns the (old path, new path) pairs that renumber_patches passes to
+    `git mv`.
+    """
+    with patch("scap.patches.gitcmd") as mock_gitcmd:
+        patches_module.renumber_patches(patch_paths, "/p", MagicMock())
+    for c in mock_gitcmd.call_args_list:
+        assert c.args[0] == "mv"
+        assert c.kwargs == {"cwd": "/p"}
+    # Each patch moves to "<new path>.renumbering" first, then to the new path.
+    mv_args = [c.args[1:] for c in mock_gitcmd.call_args_list]
+    to_temporary, from_temporary = (
+        mv_args[: len(mv_args) // 2],
+        mv_args[len(mv_args) // 2 :],
+    )
+    assert from_temporary == [
+        (temporary_path, temporary_path.removesuffix(".renumbering"))
+        for _, temporary_path in to_temporary
+    ]
+    return [(old, new) for (old, _), (_, new) in zip(to_temporary, from_temporary)]
+
+
+class TestRenumberPatches:
+    """Test renumber_patches."""
+
+    def test_trailing_gap(self):
+        assert renamed_patches(["/p/core/09-T1.patch", "/p/core/10-T2.patch"]) == [
+            ("/p/core/09-T1.patch", "/p/core/01-T1.patch"),
+            ("/p/core/10-T2.patch", "/p/core/02-T2.patch"),
+        ]
+
+    def test_gaps_in_the_middle(self):
+        assert renamed_patches(
+            ["/p/core/01-T1.patch", "/p/core/04-T2.patch", "/p/core/07-T3.patch"]
+        ) == [
+            ("/p/core/04-T2.patch", "/p/core/02-T2.patch"),
+            ("/p/core/07-T3.patch", "/p/core/03-T3.patch"),
+        ]
+
+    def test_contiguous(self):
+        assert renamed_patches(["/p/core/01-T1.patch", "/p/core/02-T2.patch"]) == []
+
+    def test_shared_number(self):
+        assert renamed_patches(
+            [
+                "/p/core/01-T1.patch",
+                "/p/core/03-T2.patch",
+                "/p/core/03-T3.patch",
+                "/p/core/07-T4.patch",
+            ]
+        ) == [
+            ("/p/core/03-T2.patch", "/p/core/02-T2.patch"),
+            ("/p/core/07-T4.patch", "/p/core/04-T4.patch"),
+        ]
+
+    def test_each_directory_numbered_separately(self):
+        assert renamed_patches(
+            [
+                "/p/core/05-T1.patch",
+                "/p/extensions/Foo/03-T2.patch",
+                "/p/extensions/Foo/a/b/04-T3.patch",
+            ]
+        ) == [
+            ("/p/core/05-T1.patch", "/p/core/01-T1.patch"),
+            ("/p/extensions/Foo/03-T2.patch", "/p/extensions/Foo/01-T2.patch"),
+            ("/p/extensions/Foo/a/b/04-T3.patch", "/p/extensions/Foo/a/b/01-T3.patch"),
+        ]
+
+    def test_dry_run_renames_nothing(self):
+        logger = MagicMock()
+        with patch("scap.patches.gitcmd") as mock_gitcmd:
+            patches_module.renumber_patches(
+                ["/p/core/09-T1.patch"], "/p", logger, dry_run=True
+            )
+        mock_gitcmd.assert_not_called()
+        logger.info.assert_called_once_with(
+            "Would renumber /p/core/09-T1.patch to /p/core/01-T1.patch"
+        )
+
+    def test_unnumbered_files_left_alone(self):
+        assert renamed_patches(
+            [
+                "/p/core/T1.patch",
+                "/p/core/README",
+                "/p/core/03-T3-v2.patch",
+                "/p/core/04-T2.patch",
+            ]
+        ) == [("/p/core/04-T2.patch", "/p/core/01-T2.patch")]
+
 
 class TestErrorHandling:
     """Test various error conditions and edge cases."""
