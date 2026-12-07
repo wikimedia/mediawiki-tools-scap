@@ -1680,7 +1680,6 @@ async def get_favicon():
 @app.get("/")
 @app.get("/admin")
 @app.get("/login")
-@app.get("/logout")
 @app.get("/jobs/{job_id}")
 @app.get("/notauthorized")
 @app.get("/mediawiki/backport")
