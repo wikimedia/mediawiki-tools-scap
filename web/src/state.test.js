@@ -114,8 +114,40 @@ describe( 'notificationsStore with several jobs', () => {
 
 		expect( Notification ).toHaveBeenCalledWith( 'SpiderPig needs you!', {
 			body: 'Job 23 requires user input',
-			requireInteraction: true
+			requireInteraction: true,
+			tag: 'spiderpig-job-23'
 		} );
+	} );
+
+	it( 'notifies again for each reminder', async () => {
+		const store = notificationsStore();
+		await store.setupUserNotificationsForJob( 23 );
+		const interaction = { id: 1, job_id: 23, prompt: 'Continue?' };
+
+		store.notifyUser( interaction );
+		store.notifyUser( interaction );
+		store.notifyUser( { ...interaction, reminded_at: 1700000300 } );
+		store.notifyUser( { ...interaction, reminded_at: 1700000600 } );
+
+		expect( Notification ).toHaveBeenCalledTimes( 3 );
+	} );
+
+	it( 'leaves the first backport question alone but reminds about it', async () => {
+		const store = notificationsStore();
+		await store.setupUserNotificationsForJob( 23 );
+		const interaction = {
+			id: 1,
+			job_id: 23,
+			prompt: 'Backport the changes? [y/N]'
+		};
+
+		store.notifyUser( interaction );
+
+		expect( Notification ).not.toHaveBeenCalled();
+
+		store.notifyUser( { ...interaction, reminded_at: 1700000300 } );
+
+		expect( Notification ).toHaveBeenCalledTimes( 1 );
 	} );
 
 	it( 'closes the notification of the job that was answered', async () => {

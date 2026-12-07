@@ -7,7 +7,7 @@ import re
 import time
 from contextlib import contextmanager
 
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -504,6 +504,9 @@ class Interaction(Base):
     responded_by: Mapped[Optional[str]]
     response: Mapped[Optional[str]]
 
+    created_at: Mapped[Optional[float]] = mapped_column(default=time.time)
+    reminded_at: Mapped[Optional[float]]
+
     @hybrid_property
     def choices_parsed(self) -> dict:
         if self.type == "choices":
@@ -577,6 +580,23 @@ class Interaction(Base):
         session.delete(i)
         session.commit()
         return i
+
+    @classmethod
+    def awaiting_response(cls, session: Session) -> List[Tuple["Interaction", "Job"]]:
+        """Returns each interaction that is waiting for a response, with its job."""
+        return list(
+            session.execute(
+                select(Interaction, Job)
+                .join(Job, Job.id == Interaction.job_id)
+                .where(Interaction.response == null())
+                .order_by(Interaction.id)
+            )
+        )
+
+    def record_reminder(self, session: Session) -> None:
+        """Records that a reminder went out for this interaction."""
+        self.reminded_at = time.time()
+        session.commit()
 
     def respond(self, session: Session, responded_by: str, response: str):
         session.execute(text("BEGIN IMMEDIATE"))

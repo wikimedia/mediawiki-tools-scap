@@ -56,6 +56,7 @@ from scap.deploy_service import Catalog, load_cluster_groups, load_service_catal
 from scap.spiderpig.events import Broadcaster
 import scap.logstash_poller as logstash_poller
 import scap.spiderpig.jobrunner as jobrunner
+import scap.spiderpig.reminder as reminder
 from scap.spiderpig.model import (
     Base,
     ErrorNote,
@@ -1222,6 +1223,105 @@ def test_the_details_of_a_prompt_go_to_the_interaction_and_the_job_log(
     } in payloads
 
 
+URL = "https://spiderpig.example"
+
+
+def test_the_gap_between_reminders_grows_to_an_hour(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at = 0
+    job_session.commit()
+
+    announced_at = []
+    for minute in range(0, 24 * 60):
+        if reminder._is_due(interaction, minute * 60):
+            announced_at.append(minute)
+            interaction.reminded_at = minute * 60
+
+    gaps = [later - earlier for earlier, later in zip([0] + announced_at, announced_at)]
+    assert gaps[:8] == [5, 10, 20, 40, 60, 60, 60, 60]
+
+
+def test_a_long_wait_is_stated_in_hours():
+    assert reminder._human_wait(35 * 60) == "35m"
+    assert reminder._human_wait(75 * 60) == "1h 15m"
+    assert reminder._human_wait(1515 * 60) == "25h 15m"
+
+
+def test_an_interaction_without_a_timestamp_gets_no_reminder(job_session):
+    """A row that predates created_at has nothing to measure the wait from."""
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at = None
+    job_session.commit()
+
+    assert not reminder._is_due(interaction, time.time())
+
+
+def test_reminder_names_the_deployer_the_job_and_the_wait(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(
+        job_session, job_id, "choices", "Continue?\n\nWhat do you want to do?"
+    )
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 15 * 60
+    job_session.commit()
+
+    assert reminder._reminder(interaction, Job.get(job_session, job_id), URL) == (
+        f"bruce: {URL}/jobs/{job_id} (scap backport 123) "
+        "has waited 15m for a response: Continue?"
+    )
+
+
+def test_a_reminder_link_drops_a_trailing_slash_from_the_url(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(job_session, job_id, "choices", "Continue?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 15 * 60
+    job_session.commit()
+
+    reminder_text = reminder._reminder(
+        interaction, Job.get(job_session, job_id), f"{URL}/"
+    )
+
+    assert reminder_text.startswith(f"bruce: {URL}/jobs/{job_id} ")
+
+
+def test_send_due_reminders_sends_once_per_interval(job_session, caplog):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 601
+    job_session.commit()
+
+    notifier = logging.getLogger("scap.notify")
+    with caplog.at_level(logging.INFO, logger="scap.notify"):
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 1
+        # The next pass is inside the interval, so it stays quiet.
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 0
+
+    assert caplog.messages == [
+        f"bruce: {URL}/jobs/{job_id} (scap backport 123) "
+        "has waited 10m for a response: Which branch?"
+    ]
+
+
+def test_an_interaction_with_a_response_gets_no_reminder(job_session, caplog):
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 601
+    interaction.respond(job_session, "selina", "master")
+
+    notifier = logging.getLogger("scap.notify")
+    with caplog.at_level(logging.INFO, logger="scap.notify"):
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 0
+
+    assert caplog.messages == []
+
+
 REVERT_CHOICES = {"Yes": "y", "No": "n", "Exit without reverting": "x"}
 
 
@@ -1251,6 +1351,8 @@ async def test_get_job_reports_the_pending_interaction(job_session):
         "has_details": False,
         "responded_by": None,
         "response": None,
+        "created_at": unittest.mock.ANY,
+        "reminded_at": None,
     }
 
 

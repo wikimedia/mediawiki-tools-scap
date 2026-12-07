@@ -175,6 +175,8 @@ DEFAULT_CONFIG = {
     "notify_patch_failures_deploy_server_patch_path": (str, "/srv/patches"),
     # SpiderPig settings
     "spiderpig_auth_server": (str, None),
+    # Where SpiderPig answers, for the links in the reminders that it announces.
+    "spiderpig_url": (str, "https://spiderpig.wikimedia.org"),
     # One group per line
     "spiderpig_admin_groups": (str, ""),
     # One group per line
