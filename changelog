@@ -1,3 +1,11 @@
+scap (4.316.0)
+
+  * spiderpig: Remind about interactions that are waiting for a response
+  * requirements: Pin the SpiderPig and Alembic dependencies
+  * spiderpig: Test the choice of OTP window in `scap spiderpig-otp`
+
+ -- Ahmon Dancy <adancy@wikimedia.org>  Mon, 07 Dec 2026 12:28:52 -0800
+
 scap (4.315.1)
 
   * spiderpig: Pass the OTP counter offset by keyword
