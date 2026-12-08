@@ -1,3 +1,12 @@
+scap (4.317.0)
+
+  * web: Update npm packages with security advisories
+  * verify-requirements.txt: Bump filelock to 4.3.3 on Python 3.11 and newer
+  * spiderpig: Remove the unused /logout page route
+  * spiderpig: JobViewerPage: Stop duplicating the job card of job 2
+
+ -- Ahmon Dancy <adancy@wikimedia.org>  Tue, 08 Dec 2026 14:39:37 -0800
+
 scap (4.316.0)
 
   * spiderpig: Remind about interactions that are waiting for a response
