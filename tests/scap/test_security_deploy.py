@@ -7,9 +7,11 @@ import textwrap
 import pytest
 from unittest.mock import patch, MagicMock
 
+from scap import main as main_module
 from scap import patches as patches_module
 
 VERSION = "1.43.0-wmf.5"
+OTHER_VERSION = "1.43.0-wmf.6"
 
 
 def run_git(repo_path, *args) -> str:
@@ -194,6 +196,7 @@ class TestDeploySecurityPatchCommand:
         app.cli_defines = {}
         app.get_logger = MagicMock()
         app.announce = MagicMock()
+        app.lock = MagicMock()
         app.lock_mediawiki_staging = MagicMock()
         app.prompt_for_approval_or_exit = MagicMock()
         app.active_wikiversions = MagicMock(return_value=[VERSION])
@@ -299,6 +302,8 @@ class TestDeploySecurityPatchCommand:
 
         # sync-world gets the log message. The command itself does not announce.
         app.prompt_for_approval_or_exit.assert_called_once()
+        app.lock.assert_called_once()
+        assert app.lock.call_args[0][0] == patches_module.BACKPORT_LOCK_FILE
         app.lock_mediawiki_staging.assert_called_once()
         sync_calls = self.sync_calls(app)
         assert len(sync_calls) == 1
@@ -439,3 +444,104 @@ class TestDeploySecurityPatchCommand:
         assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
         assert patches_module.git_is_clean(str(dirs["patches"]))
         assert not self.sync_calls(app)
+
+    @pytest.fixture
+    def other_checkout(self, dirs):
+        """Create a staged core checkout for a second version.
+
+        The sample patch does not apply to it, because its file is different.
+        """
+        other_core_dir = dirs["stage"] / f"php-{OTHER_VERSION}"
+        (other_core_dir / "includes").mkdir(parents=True)
+        init_git_repo(other_core_dir)
+        (other_core_dir / "includes" / "Example.php").write_text(
+            "<?php\nprint 'different';\n"
+        )
+        run_git(other_core_dir, "add", ".")
+        run_git(other_core_dir, "commit", "-m", "Initial commit")
+        return other_core_dir
+
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_failure_undoes_earlier_versions(
+        self, mock_lint, app, dirs, sample_patch, other_checkout
+    ):
+        """Test that a failure for one version also undoes the versions before it."""
+        app.arguments.patch = sample_patch
+        app.arguments.version = None
+        app.active_wikiversions = MagicMock(return_value=[VERSION, OTHER_VERSION])
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+        patches_head_before = run_git(dirs["patches"], "rev-parse", "HEAD")
+
+        with pytest.raises(SystemExit) as excinfo:
+            app.main()
+
+        assert "Failed to apply the patch" in str(excinfo.value)
+        # The first version was applied and committed, then undone
+        assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
+        assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head_before
+        assert not os.path.exists(self.staged_patch_path(app))
+        assert patches_module.git_is_clean(str(dirs["patches"]))
+        assert patches_module.git_is_clean(str(other_checkout))
+        assert not self.sync_calls(app)
+
+    def rolled_back_sync(self, cmd):
+        if "sync-world" in cmd:
+            raise subprocess.CalledProcessError(main_module.ROLLED_BACK_STATUS, cmd)
+
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_rolled_back_sync_undoes_patch(
+        self, mock_lint, app, dirs, sample_patch
+    ):
+        """Test that a rolled back sync removes the patch from staging and /srv/patches."""
+        app.arguments.patch = sample_patch
+        app.scap_check_call.side_effect = self.rolled_back_sync
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+        patches_head_before = run_git(dirs["patches"], "rev-parse", "HEAD")
+
+        with pytest.raises(subprocess.CalledProcessError):
+            app.main()
+
+        assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
+        assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head_before
+        assert not os.path.exists(self.staged_patch_path(app))
+        assert app.lock_mediawiki_staging.call_count == 2
+
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_rolled_back_sync_keeps_later_patches_commits(
+        self, mock_lint, app, dirs, sample_patch
+    ):
+        """Test that a rollback does not reset /srv/patches if it changed later."""
+        app.arguments.patch = sample_patch
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+
+        def commit_then_roll_back(cmd):
+            if "sync-world" in cmd:
+                (dirs["patches"] / "OTHER").write_text("other change\n")
+                run_git(dirs["patches"], "add", "OTHER")
+                run_git(dirs["patches"], "commit", "-m", "Other change")
+                self.rolled_back_sync(cmd)
+
+        app.scap_check_call.side_effect = commit_then_roll_back
+
+        with pytest.raises(subprocess.CalledProcessError):
+            app.main()
+
+        assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
+        assert os.path.exists(self.staged_patch_path(app))
+        assert "Other change" in run_git(dirs["patches"], "log", "--oneline", "-1")
+
+    @patch("scap.patches.lint.check_valid_syntax")
+    def test_main_failed_sync_keeps_patch(self, mock_lint, app, dirs, sample_patch):
+        """Test that a sync failure without a rollback does not undo the patch."""
+        app.arguments.patch = sample_patch
+        app.scap_check_call.side_effect = subprocess.CalledProcessError(
+            1, ["sync-world"]
+        )
+        core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
+
+        with pytest.raises(subprocess.CalledProcessError):
+            app.main()
+
+        assert run_git(dirs["core"], "rev-parse", "HEAD") != core_head_before
+        assert os.path.exists(self.staged_patch_path(app))
+        app.lock_mediawiki_staging.assert_called_once()

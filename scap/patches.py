@@ -6,13 +6,14 @@ import filecmp
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import timedelta, datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
-from scap import cli, utils, git, lint
+from scap import cli, utils, git, lint, main
 from scap.phorge_conduit import PhorgeConduit
 from scap.runcmd import gitcmd, FailedCommand
 from scap.utils import BRANCH_RE
@@ -887,6 +888,9 @@ def get_next_patch_number(patches_dir: str) -> str:
 # The patch directories that apply-patches reads (see SecurityPatches._populate)
 SECURITY_PATCH_REPO_RE = re.compile(r"^(core|vendor|(extensions|skins)/[^/]+)$")
 
+# The lock file of "scap backport" (see Backport._do_backport)
+BACKPORT_LOCK_FILE = "/var/lock/scap.backport.lock"
+
 
 @cli.command(
     "deploy-security-patch",
@@ -902,8 +906,11 @@ class DeploySecurityPatch(PatchOperationBase):
     patches directory and applies the patch to the staged MediaWiki code. If
     the patch applies and passes the PHP lint, the command commits it to the
     patches repository. If not, the command removes the copy, puts the staged
-    code back to its initial state and stops. When all versions are done, the
-    command asks for approval and deploys the code with sync-world.
+    code back to its initial state and stops. A failure for one version also
+    undoes the versions before it. When all versions are done, the command
+    asks for approval and deploys the code with sync-world. If sync-world
+    rolls back the deployment, the command removes the patch from the staged
+    code and from the patches repository.
 
     Use --repo to select the repository and --version to select one version.
     If you do not give --repo, the command asks for the repository. If you do
@@ -959,25 +966,39 @@ class DeploySecurityPatch(PatchOperationBase):
 
         self.get_logger().info(f'Will apply patch to versions: {", ".join(versions)}')
 
-        # Do not hold the lock during sync-world, because sync-world gets the
-        # same lock.
-        with self.lock_mediawiki_staging(reason="Deploying security patches"):
-            self.setup_patch_environment()
-            for version in versions:
-                self._add_patch_for_version(patch_path, primary_ticket, version, repo)
-
-        self.prompt_for_approval_or_exit(
-            "Patches are applied and linted. Continue with sync?",
-            "Sync cancelled. The patches are in the staging directory but are not deployed.",
+        sync_message = (
+            f'Security patch {primary_ticket} deployed for {", ".join(tickets)}'
         )
 
-        self.scap_check_call(
-            [
-                "sync-world",
-                "--pause-after-testserver-sync",
-                f'Security patch {primary_ticket} deployed for {", ".join(tickets)}',
-            ]
-        )
+        # The backport lock keeps backports out until the deployment is done.
+        # The staging lock keeps other changes out of /srv/patches while the
+        # patches change. Release the staging lock before sync-world, because
+        # sync-world gets the same lock.
+        with self.lock(BACKPORT_LOCK_FILE, reason=sync_message):
+            with self.lock_mediawiki_staging(reason="Deploying security patches"):
+                self.setup_patch_environment()
+                patches_head_before = git.sha(self.config["patch_path"], "HEAD")
+                staged_heads = self._add_patch_to_versions(
+                    patch_path, primary_ticket, versions, repo, patches_head_before
+                )
+                patches_head_after = git.sha(self.config["patch_path"], "HEAD")
+
+            self.prompt_for_approval_or_exit(
+                "Patches are applied and linted. Continue with sync?",
+                "Sync cancelled. The patches are in the staging directory but are not deployed.",
+            )
+
+            try:
+                self.scap_check_call(
+                    ["sync-world", "--pause-after-testserver-sync", sync_message]
+                )
+            except subprocess.CalledProcessError as e:
+                if e.returncode == main.ROLLED_BACK_STATUS:
+                    with self.lock_mediawiki_staging(reason="Undoing security patch"):
+                        self._undo_deployment(
+                            staged_heads, patches_head_before, patches_head_after
+                        )
+                raise
         return 0
 
     def _get_repository(self) -> str:
@@ -1036,6 +1057,64 @@ class DeploySecurityPatch(PatchOperationBase):
         if repo == "core":
             return version_dir
         return os.path.join(version_dir, repo)
+
+    def _add_patch_to_versions(
+        self,
+        patch_path: str,
+        primary_ticket: str,
+        versions: list[str],
+        repo: str,
+        patches_head_before: str,
+    ) -> dict[str, str]:
+        """Add the patch to each version. If one version fails, undo all of them.
+
+        Returns:
+            The HEAD of each staged checkout before the apply, by directory
+        """
+        staged_heads = {}
+        try:
+            for version in versions:
+                staging_repo_dir = self._get_staging_repo_dir(version, repo)
+                staged_heads[staging_repo_dir] = git.sha(staging_repo_dir, "HEAD")
+                self._add_patch_for_version(patch_path, primary_ticket, version, repo)
+        except BaseException:
+            self._reset_staged_checkouts(staged_heads)
+            self._gitcmd("reset", "--hard", patches_head_before)
+            self.get_logger().error(
+                f"Reset {self.config['patch_path']} to {patches_head_before}."
+            )
+            raise
+        return staged_heads
+
+    def _undo_deployment(
+        self,
+        staged_heads: dict[str, str],
+        patches_head_before: str,
+        patches_head_after: str,
+    ) -> None:
+        """Remove the patch from staging and /srv/patches after a rollback."""
+        logger = self.get_logger()
+        self._reset_staged_checkouts(staged_heads)
+
+        patches_dir = self.config["patch_path"]
+        # Do not remove changes that another operation made after this one
+        if git.sha(patches_dir, "HEAD") == patches_head_after and git_is_clean(
+            patches_dir
+        ):
+            self._gitcmd("reset", "--hard", patches_head_before)
+            logger.warning(f"Reset {patches_dir} to {patches_head_before}.")
+        else:
+            logger.warning(
+                f"{patches_dir} changed after the patch was committed. "
+                "Remove the patch from it manually."
+            )
+
+    def _reset_staged_checkouts(self, staged_heads: dict[str, str]) -> None:
+        for staging_repo_dir, head_before_apply in staged_heads.items():
+            gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
+            self.get_logger().warning(
+                f"Reset {staging_repo_dir} to {head_before_apply}."
+            )
 
     def _add_patch_for_version(
         self, patch_path: str, primary_ticket: str, version: str, repo: str
