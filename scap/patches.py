@@ -1061,25 +1061,24 @@ class DeploySecurityPatch(PatchOperationBase):
         self.get_logger().info(f"Copied patch to {new_patch_path}")
 
         staging_repo_dir = self._get_staging_repo_dir(version, repo)
-        head_before_apply = gitcmd("rev-parse", "HEAD", cwd=staging_repo_dir).strip()
+        head_before_apply = git.sha(staging_repo_dir, "HEAD")
 
-        self.get_logger().info(f"Applying patches for {version}...")
-        try:
-            self.scap_check_call(
-                ["apply-patches", "--train", version, "--abort-git-am-on-fail"]
-            )
-        except subprocess.CalledProcessError:
+        result = Patch(new_patch_path, ".").apply(
+            staging_repo_dir,
+            True,
+            lambda line: self.output_line(line, sensitive=True),
+        )
+        if result == ALREADY_APPLIED:
             os.remove(new_patch_path)
             utils.abort(
-                f"Failed to apply patches for {version}. Removed {new_patch_path}."
+                f"The patch is already applied in {staging_repo_dir}. "
+                f"Removed {new_patch_path}."
             )
-
-        head_after_apply = gitcmd("rev-parse", "HEAD", cwd=staging_repo_dir).strip()
-        if head_after_apply == head_before_apply:
+        if result != APPLIED:
             os.remove(new_patch_path)
             utils.abort(
-                f"Made no change to {staging_repo_dir}, please check to see if the "
-                f"patch is already applied. Removed {new_patch_path}."
+                f"Failed to apply the patch to {staging_repo_dir} "
+                f"({KNOWN_RESULTS[result]}). Removed {new_patch_path}."
             )
 
         try:
