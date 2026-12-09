@@ -927,8 +927,8 @@ class DeploySecurityPatch(PatchOperationBase):
         help="Repository name (core, vendor, extensions/<name> or skins/<name>)",
         default=None,
     )
-    @cli.argument(
-        "--branch",
+        "--version",
+        help="Version to apply the patch to (e.g., 1.43.0-wmf.5). Defaults to all active versions.",
         help="Specific branch to apply to (e.g., 1.43.0-wmf.5). Defaults to all active branches.",
         default=None,
         type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
