@@ -6,7 +6,6 @@ import filecmp
 import os
 import re
 import shutil
-import subprocess
 import sys
 from collections import defaultdict
 from datetime import timedelta, datetime
@@ -900,16 +899,15 @@ class DeploySecurityPatch(PatchOperationBase):
     Add a security patch to the patches repository, apply it and deploy it
 
     For each selected version, this command copies the patch file into the
-    patches directory and applies all of the security patches of that version
-    to the staged MediaWiki code. If the new patch applies, changes the staged
-    code and passes the PHP lint, the command commits it to the patches
-    repository. If not, the command removes the copy and stops. When all
-    versions are done, the command asks for approval and deploys the code with
-    sync-world.
+    patches directory and applies the patch to the staged MediaWiki code. If
+    the patch applies and passes the PHP lint, the command commits it to the
+    patches repository. If not, the command removes the copy, puts the staged
+    code back to its initial state and stops. When all versions are done, the
+    command asks for approval and deploys the code with sync-world.
 
-    Use --repo to select the repository and --branch to select one version.
+    Use --repo to select the repository and --version to select one version.
     If you do not give --repo, the command asks for the repository. If you do
-    not give --branch, the command uses all of the active versions.
+    not give --version, the command uses all of the active versions.
 
     The patches directory is /srv/patches. To use a different directory,
     add -Dpatch_path:/somewhere to the command line.
@@ -918,7 +916,7 @@ class DeploySecurityPatch(PatchOperationBase):
     scap deploy-security-patch --repo core /home/jdoe/T123456.patch
 
     scap deploy-security-patch --repo extensions/WikiLambda \\
-        --branch 1.42.0-wmf.20 /home/jdoe/T123456.patch
+        --version 1.42.0-wmf.20 /home/jdoe/T123456.patch
     """
 
     @cli.argument("patch", help="Path to the patch file to deploy")
@@ -927,9 +925,9 @@ class DeploySecurityPatch(PatchOperationBase):
         help="Repository name (core, vendor, extensions/<name> or skins/<name>)",
         default=None,
     )
+    @cli.argument(
         "--version",
         help="Version to apply the patch to (e.g., 1.43.0-wmf.5). Defaults to all active versions.",
-        help="Specific branch to apply to (e.g., 1.43.0-wmf.5). Defaults to all active branches.",
         default=None,
         type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
     )
@@ -1027,8 +1025,8 @@ class DeploySecurityPatch(PatchOperationBase):
         Returns:
             List of version strings (e.g., ['1.43.0-wmf.5', '1.43.0-wmf.6'])
         """
-        if self.arguments.branch:
-            return [self.arguments.branch]
+        if self.arguments.version:
+            return [self.arguments.version]
 
         return self.active_wikiversions("stage")
 

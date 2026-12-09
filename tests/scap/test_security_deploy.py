@@ -197,29 +197,12 @@ class TestDeploySecurityPatchCommand:
         app.lock_mediawiki_staging = MagicMock()
         app.prompt_for_approval_or_exit = MagicMock()
         app.active_wikiversions = MagicMock(return_value=[VERSION])
-
-        def fake_scap_check_call(cmd):
-            # Run the real patch application code in place of "scap apply-patches"
-            if cmd[0] == "apply-patches":
-                version = cmd[cmd.index("--train") + 1]
-                srcroot = os.path.join(app.config["stage_dir"], f"php-{version}")
-                security_patches = patches_module.SecurityPatches(
-                    os.path.join(app.config["patch_path"], version)
-                )
-                for security_patch in security_patches:
-                    ret = security_patch.apply(srcroot, True, lambda line: None)
-                    if ret in (
-                        patches_module.FAILED,
-                        patches_module.GIT_NOT_CLEAN,
-                        patches_module.ERROR,
-                    ):
-                        raise subprocess.CalledProcessError(1, cmd)
-
-        app.scap_check_call = MagicMock(side_effect=fake_scap_check_call)
+        app.output_line = MagicMock()
+        app.scap_check_call = MagicMock()
 
         app.arguments = MagicMock()
         app.arguments.repo = "core"
-        app.arguments.branch = VERSION
+        app.arguments.version = VERSION
         return app
 
     def staged_patch_path(self, app, name="01-T12345.patch"):
@@ -280,7 +263,7 @@ class TestDeploySecurityPatchCommand:
 
     def test_get_branches_from_active_versions(self, app):
         """Test getting versions from the active staged versions."""
-        app.arguments.branch = None
+        app.arguments.version = None
         assert app._get_branches() == [VERSION]
         app.active_wikiversions.assert_called_once_with("stage")
 
@@ -335,7 +318,7 @@ class TestDeploySecurityPatchCommand:
         with pytest.raises(SystemExit) as excinfo:
             app.main()
 
-        assert "Made no change" in str(excinfo.value)
+        assert "already applied" in str(excinfo.value)
         assert not os.path.exists(self.staged_patch_path(app, "02-T12345.patch"))
         assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
         assert patches_module.git_is_clean(str(dirs["patches"]))
@@ -351,7 +334,7 @@ class TestDeploySecurityPatchCommand:
         with pytest.raises(SystemExit) as excinfo:
             app.main()
 
-        assert "Failed to apply patches" in str(excinfo.value)
+        assert "Failed to apply the patch" in str(excinfo.value)
         assert not os.path.exists(self.staged_patch_path(app))
         assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head
         assert patches_module.git_is_clean(str(dirs["patches"]))
