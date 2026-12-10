@@ -952,7 +952,7 @@ class DeploySecurityPatch(PatchOperationBase):
 
         repo = self._get_repository()
 
-        versions = self._get_branches()
+        versions = self._get_versions()
         if not versions:
             utils.abort("No versions selected")
 
@@ -1047,7 +1047,7 @@ class DeploySecurityPatch(PatchOperationBase):
             utils.abort("No skin name supplied")
         return f"skins/{name}"
 
-    def _get_branches(self) -> list[str]:
+    def _get_versions(self) -> list[str]:
         """Determine which versions to apply patch to.
 
         Returns:

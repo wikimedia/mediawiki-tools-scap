@@ -260,14 +260,14 @@ class TestDeploySecurityPatchCommand:
             app._get_repository()
         assert "No extension name" in str(excinfo.value)
 
-    def test_get_branches_from_arg(self, app):
+    def test_get_versions_from_arg(self, app):
         """Test getting versions from command argument."""
-        assert app._get_branches() == [VERSION]
+        assert app._get_versions() == [VERSION]
 
-    def test_get_branches_from_active_versions(self, app):
+    def test_get_versions_from_active_versions(self, app):
         """Test getting versions from the active staged versions."""
         app.arguments.version = None
-        assert app._get_branches() == [VERSION]
+        assert app._get_versions() == [VERSION]
         app.active_wikiversions.assert_called_once_with("stage")
 
     def test_get_staging_repo_dir(self, app, dirs):
