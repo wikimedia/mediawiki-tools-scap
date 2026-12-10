@@ -954,7 +954,7 @@ class DeploySecurityPatch(PatchOperationBase):
 
         versions = self._get_branches()
         if not versions:
-            utils.abort("No branches selected")
+            utils.abort("No versions selected")
 
         # Make sure that each staged checkout exists before any change occurs
         for version in versions:
@@ -983,10 +983,17 @@ class DeploySecurityPatch(PatchOperationBase):
                 )
                 patches_head_after = git.sha(self.config["patch_path"], "HEAD")
 
-            self.prompt_for_approval_or_exit(
-                "Patches are applied and linted. Continue with sync?",
-                "Sync cancelled. The patches are in the staging directory but are not deployed.",
-            )
+            try:
+                self.prompt_for_approval_or_exit(
+                    "Patches are applied and linted. Continue with sync?",
+                    "Sync cancelled. Removing the patch from staging and the patches repository.",
+                )
+            except SystemExit:
+                with self.lock_mediawiki_staging(reason="Undoing security patch"):
+                    self._undo_deployment(
+                        staged_heads, patches_head_before, patches_head_after
+                    )
+                raise
 
             try:
                 self.scap_check_call(
@@ -1075,8 +1082,9 @@ class DeploySecurityPatch(PatchOperationBase):
         try:
             for version in versions:
                 staging_repo_dir = self._get_staging_repo_dir(version, repo)
-                staged_heads[staging_repo_dir] = git.sha(staging_repo_dir, "HEAD")
+                head_before_apply = git.sha(staging_repo_dir, "HEAD")
                 self._add_patch_for_version(patch_path, primary_ticket, version, repo)
+                staged_heads[staging_repo_dir] = head_before_apply
         except BaseException:
             self._reset_staged_checkouts(staged_heads)
             self._gitcmd("reset", "--hard", patches_head_before)
