@@ -49,31 +49,31 @@ wikikube:
   environments:
     staging-codfw:
       datacenter: codfw
-      type: STAGING
+      type: staging
     staging-eqiad:
       datacenter: eqiad
-      type: STAGING
+      type: staging
       aliases: [staging]
     codfw:
       datacenter: codfw
-      type: PRODUCTION
+      type: production
     eqiad:
       datacenter: eqiad
-      type: PRODUCTION
-  environment_stages: [CANARY, DEFAULT]
-  environment_default_stage: DEFAULT
+      type: production
+  environment_stages: [canary, default]
+  environment_default_stage: default
 
 dse-k8s:
   dir: dse-k8s-services
   environments:
     dse-k8s-codfw:
       datacenter: codfw
-      type: PRODUCTION
+      type: production
     dse-k8s-eqiad:
       datacenter: eqiad
-      type: PRODUCTION
-  environment_stages: [CANARY, DEFAULT]
-  environment_default_stage: DEFAULT
+      type: production
+  environment_stages: [canary, default]
+  environment_default_stage: default
 """
 
 CONFTOOL_STATE = """
@@ -93,12 +93,12 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - production
       - eqiad:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - production
 """
 
@@ -151,12 +151,24 @@ def test_load_cluster_groups(cluster_groups):
         "codfw",
         "eqiad",
     ]
-    assert group.environment_stages == ["CANARY", "DEFAULT"]
-    assert group.environment_default_stage == "DEFAULT"
+    assert group.environment_stages == ["canary", "default"]
+    assert group.environment_default_stage == "default"
     assert group.dir == "services"
     assert cluster_groups["dse-k8s"].dir == "dse-k8s-services"
     assert group.resolve("staging", "a test").name == "staging-eqiad"
-    assert group.resolve("codfw", "a test").type == "PRODUCTION"
+    assert group.resolve("codfw", "a test").type == "production"
+
+
+def test_load_cluster_groups_accepts_uppercase_types(tmp_path):
+    """The uppercase types of the puppet catalog load as the lowercase ones."""
+    contents = CLUSTER_GROUPS.replace("type: staging", "type: STAGING").replace(
+        "type: production", "type: PRODUCTION"
+    )
+    group = load_cluster_groups(
+        write(tmp_path, "cluster-groups.yaml", contents), "services"
+    )["wikikube"]
+    assert group.resolve("staging", "a test").type == "staging"
+    assert group.resolve("codfw", "a test").type == "production"
 
 
 def test_load_service_catalog(tmp_path, cluster_groups):
@@ -277,15 +289,15 @@ def test_plan_names_the_group_of_each_step(tmp_path, cluster_groups):
     steps = plan(load(tmp_path, cluster_groups, SHELLBOX), "eqiad", "/", 5)
 
     assert list(steps) == [
-        DeploymentGroup("staging-eqiad", "DEFAULT"),
-        DeploymentGroup("codfw", "CANARY"),
-        DeploymentGroup("eqiad", "CANARY"),
-        DeploymentGroup("codfw", "DEFAULT"),
-        DeploymentGroup("eqiad", "DEFAULT"),
+        DeploymentGroup("staging-eqiad", "default"),
+        DeploymentGroup("codfw", "canary"),
+        DeploymentGroup("eqiad", "canary"),
+        DeploymentGroup("codfw", "default"),
+        DeploymentGroup("eqiad", "default"),
     ]
     assert [
         command.environment
-        for command in steps[DeploymentGroup("staging-eqiad", "DEFAULT")]
+        for command in steps[DeploymentGroup("staging-eqiad", "default")]
     ] == ["staging"]
 
 
@@ -306,11 +318,11 @@ def test_diff_job_of_each_command(tmp_path, cluster_groups):
         "helmfile -e codfw --selector name=production diff --context 5 --detailed-exitcode --suppress-secrets",
         "helmfile -e eqiad --selector name=production diff --context 5 --detailed-exitcode --suppress-secrets",
     ]
-    assert commands[0].label == "shellbox in staging (STAGING/DEFAULT)"
+    assert commands[0].label == "shellbox in staging (staging cluster)"
     # The job runs where the step does, and its group is the environment.
     assert jobs[0].directory == commands[0].directory
     assert jobs[0].group == "staging"
-    assert jobs[0].label == "shellbox in staging (STAGING/DEFAULT)"
+    assert jobs[0].label == "shellbox in staging (staging cluster)"
 
 
 def test_label_names_the_release(tmp_path, cluster_groups):
@@ -326,15 +338,15 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - canary-media:
-                stage: CANARY
+                stage: canary
 """,
     )
     (group,) = plan(service_config, "eqiad", "/", 5).values()
     assert [command.label for command in group] == [
-        "canary of shellbox in codfw (PRODUCTION/CANARY)",
-        "canary-media of shellbox in codfw (PRODUCTION/CANARY)",
+        "canary release of shellbox in codfw (production cluster, canary stage)",
+        "canary-media release of shellbox in codfw (production cluster, canary stage)",
     ]
     # A step that names a release does not repeat it.
     assert group[0].release_label("canary") == group[0].label
@@ -342,7 +354,40 @@ namespaces:
     step = next(
         iter(plan(load(tmp_path, cluster_groups, SHELLBOX), "eqiad", "/", 5).values())
     )[0]
-    assert step.release_label("main") == "main of shellbox in staging (STAGING/DEFAULT)"
+    assert (
+        step.release_label("main")
+        == "main release of shellbox in staging (staging cluster)"
+    )
+
+
+def test_releases_of_names_the_release_and_its_namespace(tmp_path, cluster_groups):
+    """A step that deploys every release of a namespace is named by the namespace alone."""
+    service_config = load(
+        tmp_path,
+        cluster_groups,
+        """
+cluster_group: wikikube
+namespaces:
+  shellbox:
+    environments:
+      - codfw:
+          releases:
+            - canary:
+                stage: canary
+            - canary-media:
+                stage: canary
+  shellbox-media:
+    environments:
+      - codfw
+""",
+    )
+    groups = plan(service_config, "eqiad", "/", 5)
+    assert scap.deploy_service._releases_of(
+        groups[DeploymentGroup("codfw", "canary")]
+    ) == ["canary release of shellbox", "canary-media release of shellbox"]
+    assert scap.deploy_service._releases_of(
+        groups[DeploymentGroup("codfw", "default")]
+    ) == ["shellbox-media"]
 
 
 def test_plan_namespace_selects_the_helmfile_directory(tmp_path, cluster_groups):
@@ -380,7 +425,7 @@ namespaces:
       - dse-k8s-codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - main
       - dse-k8s-eqiad
 """,
@@ -427,8 +472,8 @@ def test_plan_honors_environment_stages_order(tmp_path):
             tmp_path,
             "cluster-groups.yaml",
             CLUSTER_GROUPS.replace(
-                "environment_stages: [CANARY, DEFAULT]",
-                "environment_stages: [DEFAULT, CANARY]",
+                "environment_stages: [canary, default]",
+                "environment_stages: [default, canary]",
             ),
         ),
         "services",
@@ -467,10 +512,10 @@ ml-serve:
   environments:
     ml-serve-codfw:
       datacenter: codfw
-      type: PRODUCTION
+      type: production
     ml-serve-eqiad:
       datacenter: eqiad
-      type: PRODUCTION
+      type: production
   environment_stages: [experimental, rollout]
   environment_default_stage: rollout
 """,
@@ -511,28 +556,28 @@ namespaces:
     "contents,expected",
     [
         (
-            CLUSTER_GROUPS.replace("type: STAGING", "type: TESTING", 1),
-            "must be one of STAGING, PRODUCTION",
+            CLUSTER_GROUPS.replace("type: staging", "type: TESTING", 1),
+            "must be one of staging, production",
         ),
         (
-            CLUSTER_GROUPS.replace("[CANARY, DEFAULT]", "[CANARY, CANARY]"),
+            CLUSTER_GROUPS.replace("[canary, default]", "[canary, canary]"),
             "contains duplicate entries",
         ),
         (
-            CLUSTER_GROUPS.replace("environment_default_stage: DEFAULT", "", 1),
+            CLUSTER_GROUPS.replace("environment_default_stage: default", "", 1),
             "environment_default_stage of cluster group wikikube must be a non-empty string",
         ),
         (
-            CLUSTER_GROUPS.replace("environment_default_stage: DEFAULT", "x: 1", 1),
+            CLUSTER_GROUPS.replace("environment_default_stage: default", "x: 1", 1),
             r"unexpected key\(s\): x",
         ),
         (
             CLUSTER_GROUPS.replace(
-                "environment_default_stage: DEFAULT",
-                "environment_default_stage: PRODUCTION",
+                "environment_default_stage: default",
+                "environment_default_stage: production",
                 1,
             ),
-            "must be one of its environment_stages \\(CANARY, DEFAULT\\), not 'PRODUCTION'",
+            "must be one of its environment_stages \\(canary, default\\), not 'production'",
         ),
         (
             CLUSTER_GROUPS.replace("dir: dse-k8s-services", "dir: []"),
@@ -547,7 +592,7 @@ namespaces:
             "datacenter of environment staging-codfw",
         ),
         (
-            CLUSTER_GROUPS.replace("  environment_stages: [CANARY, DEFAULT]\n", ""),
+            CLUSTER_GROUPS.replace("  environment_stages: [canary, default]\n", ""),
             "environment_stages of cluster group wikikube must be a non-empty list",
         ),
         (
@@ -581,8 +626,8 @@ def test_invalid_cluster_groups(tmp_path, contents, expected):
             "both refer to environment staging-eqiad",
         ),
         (
-            SHELLBOX.replace("stage: CANARY", "stage: TESTSERVERS"),
-            "must be one of CANARY, DEFAULT",
+            SHELLBOX.replace("stage: canary", "stage: TESTSERVERS"),
+            "must be one of canary, default",
         ),
         (
             SHELLBOX.replace(
@@ -620,7 +665,7 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - main
       - eqiad
   shellbox-media:
@@ -628,7 +673,7 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - main
       - eqiad
 """,
@@ -642,9 +687,9 @@ namespaces:
         )
         for group in plan(service_config, "eqiad", "/", 5).values()
     ] == [
-        ("PRODUCTION", "CANARY", "codfw", ["shellbox", "shellbox-media"]),
-        ("PRODUCTION", "DEFAULT", "codfw", ["shellbox", "shellbox-media"]),
-        ("PRODUCTION", "DEFAULT", "eqiad", ["shellbox", "shellbox-media"]),
+        ("production", "canary", "codfw", ["shellbox", "shellbox-media"]),
+        ("production", "default", "codfw", ["shellbox", "shellbox-media"]),
+        ("production", "default", "eqiad", ["shellbox", "shellbox-media"]),
     ]
 
 
@@ -765,15 +810,15 @@ CHECKS = """
 checks:
   # "staging" is an alias of the staging-eqiad environment.
   staging:
-    DEFAULT:
+    default:
       - commands:
           - httpbb --host=shellbox.staging /srv/tests/shellbox.yaml
   codfw:
-    CANARY:
+    canary:
       - commands:
           - httpbb --host=shellbox-canary.codfw /srv/tests/shellbox.yaml
       - manual: Check the dashboards of shellbox
-    DEFAULT:
+    default:
       - commands:
           - httpbb --host=shellbox.codfw /srv/tests/shellbox.yaml
           - check-graphs shellbox
@@ -781,7 +826,7 @@ checks:
           # A duplicate of a command of the check above.
           - check-graphs shellbox
   eqiad:
-    DEFAULT:
+    default:
       - commands:
           - httpbb --host=shellbox.eqiad /srv/tests/shellbox.yaml
       # No question: the deployer is asked about the group by name.
@@ -799,21 +844,21 @@ def test_load_checks(tmp_path, cluster_groups):
     service_config = load(tmp_path, cluster_groups, SHELLBOX_WITH_CHECKS)
 
     assert service_config.checks == {
-        DeploymentGroup("staging-eqiad", "DEFAULT"): GroupChecks(
+        DeploymentGroup("staging-eqiad", "default"): GroupChecks(
             ["httpbb --host=shellbox.staging /srv/tests/shellbox.yaml"], []
         ),
-        DeploymentGroup("codfw", "CANARY"): GroupChecks(
+        DeploymentGroup("codfw", "canary"): GroupChecks(
             ["httpbb --host=shellbox-canary.codfw /srv/tests/shellbox.yaml"],
             ["Check the dashboards of shellbox"],
         ),
-        DeploymentGroup("codfw", "DEFAULT"): GroupChecks(
+        DeploymentGroup("codfw", "default"): GroupChecks(
             [
                 "httpbb --host=shellbox.codfw /srv/tests/shellbox.yaml",
                 "check-graphs shellbox",
             ],
             [],
         ),
-        DeploymentGroup("eqiad", "DEFAULT"): GroupChecks(
+        DeploymentGroup("eqiad", "default"): GroupChecks(
             ["httpbb --host=shellbox.eqiad /srv/tests/shellbox.yaml"], [""]
         ),
     }
@@ -828,43 +873,43 @@ def test_load_checks_of_a_service_that_defines_none(tmp_path, cluster_groups):
     [
         # An environment that the cluster group does not define.
         (
-            "checks:\n  nowhere:\n    DEFAULT:\n      - commands: [true]\n",
+            "checks:\n  nowhere:\n    default:\n      - commands: [true]\n",
             "names environment 'nowhere'",
         ),
         # Two names of one environment.
         (
-            "checks:\n  staging:\n    DEFAULT: []\n"
-            "  staging-eqiad:\n    DEFAULT: []\n",
+            "checks:\n  staging:\n    default: []\n"
+            "  staging-eqiad:\n    default: []\n",
             "both refer to environment",
         ),
         # A stage that the cluster group does not define.
         (
-            "checks:\n  codfw:\n    STAGING:\n      - commands: [true]\n",
+            "checks:\n  codfw:\n    staging:\n      - commands: [true]\n",
             "does not define",
         ),
         # A check type that scap does not run.
         (
-            "checks:\n  codfw:\n    DEFAULT:\n      - logstash_check: {threshold: 5}\n",
+            "checks:\n  codfw:\n    default:\n      - logstash_check: {threshold: 5}\n",
             "unsupported check type",
         ),
         # Two check types in one check.
         (
-            "checks:\n  codfw:\n    DEFAULT:\n      - commands: [true]\n        other: []\n",
+            "checks:\n  codfw:\n    default:\n      - commands: [true]\n        other: []\n",
             "exactly one check type",
         ),
         # A manual check that is not a question.
         (
-            "checks:\n  codfw:\n    DEFAULT:\n      - manual: [a, b]\n",
+            "checks:\n  codfw:\n    default:\n      - manual: [a, b]\n",
             "must be the question to ask",
         ),
         # Commands that are not a list of strings.
         (
-            "checks:\n  codfw:\n    DEFAULT:\n      - commands: true\n",
+            "checks:\n  codfw:\n    default:\n      - commands: true\n",
             "list of command strings",
         ),
         # The checks of a stage that are not a list.
         (
-            "checks:\n  codfw:\n    DEFAULT:\n      commands: [true]\n",
+            "checks:\n  codfw:\n    default:\n      commands: [true]\n",
             "must be a list",
         ),
     ],
@@ -917,17 +962,17 @@ def test_deploy_runs_the_checks_of_each_stage(tmp_path, monkeypatch):
     # the checks of its own environment at its own stage, and a group that the
     # checks do not name runs none.
     assert done == [
-        "shellbox in staging (STAGING/DEFAULT)",
+        "shellbox in staging (staging cluster)",
         ["httpbb --host=shellbox.staging /srv/tests/shellbox.yaml"],
-        "canary of shellbox in codfw (PRODUCTION/CANARY)",
+        "canary release of shellbox in codfw (production cluster, canary stage)",
         ["httpbb --host=shellbox-canary.codfw /srv/tests/shellbox.yaml"],
-        "canary of shellbox in eqiad (PRODUCTION/CANARY)",
-        "production of shellbox in codfw (PRODUCTION/DEFAULT)",
+        "canary release of shellbox in eqiad (production cluster, canary stage)",
+        "production release of shellbox in codfw (production cluster)",
         [
             "httpbb --host=shellbox.codfw /srv/tests/shellbox.yaml",
             "check-graphs shellbox",
         ],
-        "production of shellbox in eqiad (PRODUCTION/DEFAULT)",
+        "production release of shellbox in eqiad (production cluster)",
         ["httpbb --host=shellbox.eqiad /srv/tests/shellbox.yaml"],
     ]
 
@@ -1002,7 +1047,7 @@ def test_deploy_asks_the_manual_checks(tmp_path, monkeypatch):
     # The question of the config, and the name of the group when it has none.
     assert [question.splitlines()[0] for question in asked] == [
         "Check the dashboards of shellbox.",
-        "The deployment of eqiad at stage DEFAULT is complete.",
+        "The deployment of eqiad at stage default is complete.",
     ]
 
 
@@ -1061,9 +1106,9 @@ def test_main_rejects_checks_that_no_group_runs(tmp_path, monkeypatch):
         "services:\n  shellbox:\n"
         + textwrap.indent(
             # staging deploys every release at the default stage, so it has no
-            # group at the CANARY stage.
+            # group at the canary stage.
             (
-                "checks:\n  staging:\n    CANARY:\n      - commands: ['true']\n"
+                "checks:\n  staging:\n    canary:\n      - commands: ['true']\n"
                 + SHELLBOX
             ).strip("\n"),
             "    ",
@@ -1189,10 +1234,10 @@ def test_select_release_keeps_the_order_of_the_stages(tmp_path, cluster_groups):
         group: [" ".join(command.apply_command()) for command in commands]
         for group, commands in steps.items()
     } == {
-        DeploymentGroup("codfw", "CANARY"): [
+        DeploymentGroup("codfw", "canary"): [
             "helmfile -e codfw --selector name=canary apply --context 5"
         ],
-        DeploymentGroup("eqiad", "CANARY"): [
+        DeploymentGroup("eqiad", "canary"): [
             "helmfile -e eqiad --selector name=canary apply --context 5"
         ],
     }
@@ -1209,7 +1254,7 @@ def test_select_release_of_a_step_that_deploys_every_release(tmp_path, cluster_g
         group: [" ".join(command.apply_command()) for command in commands]
         for group, commands in steps.items()
     } == {
-        DeploymentGroup("staging-eqiad", "DEFAULT"): [
+        DeploymentGroup("staging-eqiad", "default"): [
             "helmfile -e staging --selector name=main apply --context 5"
         ],
     }
@@ -1241,8 +1286,8 @@ def test_main_deploys_one_release(tmp_path, monkeypatch):
 
     assert app.main() == 0
     assert list(deployed[0]) == [
-        DeploymentGroup("codfw", "CANARY"),
-        DeploymentGroup("eqiad", "CANARY"),
+        DeploymentGroup("codfw", "canary"),
+        DeploymentGroup("eqiad", "canary"),
     ]
     assert said[0] == (
         "Started scap deploy-service --release shellbox/canary shellbox: T442586 fix"
@@ -1333,7 +1378,7 @@ def test_apply_retries_only_the_steps_that_failed(
 
     monkeypatch.setattr(app, "_apply", fake_apply)
 
-    assert app._apply_until_it_works(DeploymentGroup("eqiad", "CANARY"), group) is None
+    assert app._apply_until_it_works(DeploymentGroup("eqiad", "canary"), group) is None
     assert attempts == [["shellbox", "shellbox-media"], ["shellbox"]]
     # The step that failed is repaired before it runs again.
     assert repaired == ["main"]
@@ -1350,7 +1395,7 @@ def test_apply_that_keeps_failing_rolls_back(tmp_path, cluster_groups, monkeypat
     (group,) = plan(
         load(tmp_path, cluster_groups, TWO_NAMESPACES), "eqiad", "/", 5
     ).values()
-    assert app._apply_until_it_works(DeploymentGroup("eqiad", "CANARY"), group) == "b"
+    assert app._apply_until_it_works(DeploymentGroup("eqiad", "canary"), group) == "b"
 
 
 def _rollback(environment, namespace, release, revision=1):
@@ -1359,9 +1404,10 @@ def _rollback(environment, namespace, release, revision=1):
         environment,
         None,
         5,
-        "PRODUCTION",
-        "PRODUCTION",
+        "production",
+        "production",
         namespace,
+        "default",
     )
     return Rollback(
         command,
@@ -1395,10 +1441,10 @@ def test_roll_back_unwinds_the_later_group_first(tmp_path, monkeypatch):
 
     app._roll_back(
         {
-            DeploymentGroup("codfw", "CANARY"): [
+            DeploymentGroup("codfw", "canary"): [
                 _rollback("codfw", "shellbox", "canary")
             ],
-            DeploymentGroup("eqiad", "DEFAULT"): [
+            DeploymentGroup("eqiad", "default"): [
                 _rollback("eqiad", "shellbox", "production")
             ],
         }
@@ -1421,10 +1467,10 @@ def test_roll_back_question(tmp_path, monkeypatch):
 
     app._roll_back(
         {
-            DeploymentGroup("staging-eqiad", "DEFAULT"): [
+            DeploymentGroup("staging-eqiad", "default"): [
                 _rollback("staging", "shellbox", "main")
             ],
-            DeploymentGroup("codfw", "CANARY"): [
+            DeploymentGroup("codfw", "canary"): [
                 _rollback("codfw", "shellbox", "canary"),
                 # The deployment installed this one, so the rollback removes it.
                 _rollback("codfw", "shellbox-media", "canary", revision=None),
@@ -1434,9 +1480,9 @@ def test_roll_back_question(tmp_path, monkeypatch):
 
     assert asked == [
         "Roll back what was already deployed?\n"
-        "    [PRODUCTION/CANARY] codfw: shellbox, shellbox-media\n"
-        "        uninstalls canary of shellbox-media\n"
-        "    [STAGING/DEFAULT] staging-eqiad: shellbox"
+        "    codfw (production cluster, canary stage): shellbox, shellbox-media\n"
+        "        uninstalls canary release of shellbox-media\n"
+        "    staging-eqiad (staging cluster): shellbox"
     ]
 
 
@@ -1465,7 +1511,7 @@ def test_roll_back_of_one_group_runs_at_the_same_time(tmp_path, monkeypatch):
 
     app._roll_back(
         {
-            DeploymentGroup("eqiad", "CANARY"): [
+            DeploymentGroup("eqiad", "canary"): [
                 _rollback("eqiad", "shellbox", "canary"),
                 _rollback("eqiad", "shellbox-media", "canary"),
             ]
@@ -1509,7 +1555,7 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - main
 """,
     )
@@ -1529,8 +1575,8 @@ namespaces:
     # An entry with no body deploys every release.
     assert staging.releases == []
     assert [(r.name, r.stage) for r in codfw.releases] == [
-        ("canary", "CANARY"),
-        ("main", "DEFAULT"),
+        ("canary", "canary"),
+        ("main", "default"),
     ]
 
 
@@ -1547,14 +1593,14 @@ namespaces:
       - codfw:
           releases:
             - canary:
-                stage: CANARY
+                stage: canary
             - main
 """,
     )
     (ns,) = service_config.namespaces
     assert [(r.name, r.stage) for r in ns.environments["codfw"].releases] == [
-        ("canary", "CANARY"),
-        ("main", "DEFAULT"),
+        ("canary", "canary"),
+        ("main", "default"),
     ]
 
 
