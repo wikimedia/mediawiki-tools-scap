@@ -499,9 +499,10 @@ class TestDeploySecurityPatchCommand:
         core_head_before = run_git(dirs["core"], "rev-parse", "HEAD")
         patches_head_before = run_git(dirs["patches"], "rev-parse", "HEAD")
 
-        with pytest.raises(subprocess.CalledProcessError):
+        with pytest.raises(SystemExit) as excinfo:
             app.main()
 
+        assert "The deployment was rolled back" in str(excinfo.value)
         assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before
         assert run_git(dirs["patches"], "rev-parse", "HEAD") == patches_head_before
         assert not os.path.exists(self.staged_patch_path(app))
@@ -524,7 +525,7 @@ class TestDeploySecurityPatchCommand:
 
         app.scap_check_call.side_effect = commit_then_roll_back
 
-        with pytest.raises(subprocess.CalledProcessError):
+        with pytest.raises(SystemExit):
             app.main()
 
         assert run_git(dirs["core"], "rev-parse", "HEAD") == core_head_before

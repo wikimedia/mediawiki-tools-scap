@@ -1003,6 +1003,7 @@ class DeploySecurityPatch(PatchOperationBase):
                         self._undo_deployment(
                             staged_heads, patches_head_before, patches_head_after
                         )
+                    utils.abort("The deployment was rolled back")
                 raise
         return 0
 
