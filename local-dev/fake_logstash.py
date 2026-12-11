@@ -17,8 +17,9 @@
     -------------------
 
     Scap sends these clauses: bool with filter, should and must_not; term and
-    terms filters; a range on @timestamp. An unsupported clause raises. A
-    fake must not answer a question that it does not understand.
+    terms filters; a range on @timestamp. It asks for these aggregations:
+    composite on @timestamp, terms, and cardinality. An unsupported clause
+    raises. A fake must not answer a question that it does not understand.
 """
 
 import datetime
@@ -37,6 +38,10 @@ HISTORY_BUCKETS = HISTORY_DAYS * 24 * 3600 // BUCKET_SECONDS
 # samples of analyze() have a spread, and the largest of them is the outlier
 # that the analysis removes.
 BUCKET_PATTERN = [1, 1, 2, 1, 1, 3, 1, 1, 2, 9]
+
+# How many consecutive records of one row share a reqId. A check counts
+# requests, so its count is smaller than the count of records.
+RECORDS_PER_REQUEST = 2
 
 # Records of the last window, which a check() counts, and records of the last
 # 90 days, which analyze() counts.
@@ -114,11 +119,12 @@ def _timestamp(when) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-def _record(when, wiki, channel, level=None, index=0, version=None) -> dict:
+def _record(when, wiki, channel, req_id, level=None, index=0, version=None) -> dict:
     """One mediawiki record, in the shape that logstash holds."""
     message = REQID_PREFIX + MESSAGES[index % len(MESSAGES)]
 
     return {
+        "reqId": req_id,
         "@timestamp": _timestamp(when),
         "type": "mediawiki",
         "channel": channel,
@@ -126,7 +132,7 @@ def _record(when, wiki, channel, level=None, index=0, version=None) -> dict:
         "wiki": wiki,
         "mwversion": version or VERSIONS[0],
         "normalized_message": message,
-        "message": message.replace("{reqId}", "0c260e85").replace(
+        "message": message.replace("{reqId}", req_id).replace(
             "{exception_url}", "/w/api.php"
         ),
         "exception_url": "/w/api.php",
@@ -204,6 +210,7 @@ def records(now=None) -> list:
                 when,
                 wiki,
                 channel,
+                f"k8s-{index}-{count // RECORDS_PER_REQUEST}",
                 index=index,
                 version=VERSIONS[count % len(VERSIONS)],
             )
@@ -221,15 +228,21 @@ def records(now=None) -> list:
                 when,
                 wiki,
                 channel,
+                f"baremetal-{index}-{count // RECORDS_PER_REQUEST}",
                 index=index,
                 version=VERSIONS[count % len(VERSIONS)],
             )
             record["host"] = host
             res.append(record)
 
-    for namespace, release, channel, level in EXCLUDED_RECORDS:
+    for index, row in enumerate(EXCLUDED_RECORDS):
+        namespace, release, channel, level = row
         record = _record(
-            now - datetime.timedelta(seconds=5), "enwiki", channel, level=level
+            now - datetime.timedelta(seconds=5),
+            "enwiki",
+            channel,
+            f"excluded-{index}",
+            level=level,
         )
         record["kubernetes"] = {"labels": {"deployment": namespace, "release": release}}
         res.append(record)
@@ -401,13 +414,27 @@ def _aggregations(aggs: dict, matching: list) -> dict:
 
     for name, body in aggs.items():
         if "composite" in body:
-            res[name] = _composite_buckets(body["composite"], matching)
+            res[name] = _composite_buckets(
+                body["composite"], body.get("aggs", {}), matching
+            )
         elif "terms" in body:
             res[name] = _terms_buckets(body["terms"], matching)
+        elif "cardinality" in body:
+            res[name] = _cardinality(body["cardinality"], matching)
         else:
             raise UnsupportedQuery(f"unsupported aggregation {sorted(body)}")
 
     return res
+
+
+def _cardinality(cardinality: dict, matching: list) -> dict:
+    """The count of distinct values of one field. A record without it is not counted.
+
+    Elasticsearch gives an estimate. This count is exact.
+    """
+    values = {_field(record, cardinality["field"]) for record in matching}
+    values.discard(None)
+    return {"value": len(values)}
 
 
 def _terms_buckets(terms: dict, matching: list) -> dict:
@@ -459,21 +486,25 @@ def _hits_response(request: dict, matching: list) -> dict:
     }
 
 
-def _composite_buckets(composite: dict, matching: list) -> dict:
+def _composite_buckets(composite: dict, aggs: dict, matching: list) -> dict:
     size = composite["size"]
     after = composite.get("after", {}).get("timestamp")
 
-    counts = {}
+    records_by_key = {}
     for record in matching:
-        key = _bucket_key(record)
-        counts[key] = counts.get(key, 0) + 1
+        records_by_key.setdefault(_bucket_key(record), []).append(record)
 
-    keys = sorted(key for key in counts if after is None or key > after)
+    keys = sorted(key for key in records_by_key if after is None or key > after)
     page = keys[:size]
 
     res = {
         "buckets": [
-            {"key": {"timestamp": key}, "doc_count": counts[key]} for key in page
+            {
+                "key": {"timestamp": key},
+                "doc_count": len(records_by_key[key]),
+                **_aggregations(aggs, records_by_key[key]),
+            }
+            for key in page
         ]
     }
     if len(keys) > size:

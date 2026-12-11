@@ -1238,7 +1238,7 @@ class SupervisionCheck:
 class LogstashCheck(SupervisionCheck):
     """An error-rate check evaluated against logstash.
 
-    `threshold` is the error count at or above which the check fails. By default
+    `threshold` is the count of requests with errors at or above which the check fails. By default
     the check supervises the targets of its rule's scope at the current stage;
     `scope` and `stage` override which deployments it supervises (see DeploymentsConfig
     docstring).
@@ -1329,7 +1329,7 @@ class DeploymentsConfig:
         latter measure reflects the traffic the commands generated.
 
     A "commands" check is a list of shell command strings to run (e.g. httpbb invocations).
-    A "logstash_check" takes a "threshold" (error count) and optional "scope" and "stage"
+    A "logstash_check" takes a "threshold" (count of requests with errors) and optional "scope" and "stage"
     overrides. By default a check supervises the targets of its rule's scope that were deployed
     at the current stage. The overrides let a check instead supervise a different scope and/or
     stage - for example, a pretrain canary-stage check can supervise the train production fleet

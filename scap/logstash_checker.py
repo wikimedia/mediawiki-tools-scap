@@ -10,10 +10,15 @@ from scap import cli, kubernetes, logstash, logstash_checker, targets
 # needing to import scap.logstash too.
 CheckServiceError = logstash.CheckServiceError
 
+# Counts the distinct requests among the matching records. A record without a
+# reqId is not counted.
+ERROR_REQUESTS_AGG = {"cardinality": {"field": "reqId.keyword"}}
+
 
 @cli.command(
     "analyze-logstash",
-    help="Analyze mediawiki logstash history for a deployment stage and suggest an error count threshold",
+    help="Analyze mediawiki logstash history for a deployment stage and suggest a threshold "
+    "for the count of requests with errors",
 )
 class LogstashCheckerCommand(cli.Application):
     @cli.argument(
@@ -124,20 +129,25 @@ class LogstashChecker:
 
     def check(self, threshold) -> bool:
         """
-        Retrieve matching deployment errors for the last self.window_size seconds.
-        If the error count is below threshold, returns True. If at or above the
-        threshold, returns False after logging the top 5 errors.
+        Returns True if fewer than `threshold` requests logged an error in the
+        last self.window_size seconds. Otherwise logs the top 5 errors and
+        returns False.
+
+        One request can log many errors, so the check counts requests. A single
+        request once logged 103 errors in one 20-second window (T435419).
         """
         q = self._build_query()
         r = self.logstash.run_query(q)
 
         hits_total = r["hits"]["total"]
-        count = hits_total["value"]
-        hits_rel = hits_total["relation"]
-        assert hits_rel in ["eq", "gte"]
+        assert hits_total["relation"] in ["eq", "gte"]
+        count = r["aggregations"]["error_requests"]["value"]
 
         targets = f" for {self.label}" if self.label else ""
-        prefix = f"Logstash checker counted {count} error(s){targets} in the last {self.window_size} seconds"
+        prefix = (
+            f"Logstash checker counted {count} request(s) with errors "
+            f"({hits_total['value']} error(s)){targets} in the last {self.window_size} seconds"
+        )
 
         if count >= threshold:
             self.logger.error("%s. The threshold is %d.", prefix, threshold)
@@ -307,7 +317,8 @@ class LogstashChecker:
 
     def _fetch_history_counts(self, history_days) -> list:
         """
-        Fetch per-window error counts for the last history_days days.
+        Returns the count of requests with errors in each window of the last
+        history_days days. A window with no error is left out.
 
         Uses a composite aggregation with pagination to avoid Elasticsearch's
         max_buckets limit, which would be exceeded when scanning large time
@@ -347,11 +358,16 @@ class LogstashChecker:
                 composite["after"] = after_key
 
             q = dict(base_q)
-            q["aggs"] = {"counts": {"composite": composite}}
+            q["aggs"] = {
+                "counts": {
+                    "composite": composite,
+                    "aggs": {"error_requests": ERROR_REQUESTS_AGG},
+                }
+            }
 
             r = self.logstash.run_query(q)
             buckets = r["aggregations"]["counts"]["buckets"]
-            counts.extend(bucket["doc_count"] for bucket in buckets)
+            counts.extend(bucket["error_requests"]["value"] for bucket in buckets)
 
             after_key = r["aggregations"]["counts"].get("after_key")
             if after_key is None or len(buckets) < PAGE_SIZE:
@@ -364,6 +380,7 @@ class LogstashChecker:
 
         # Return up to 500 log records
         q["size"] = 500
+        q["aggs"] = {"error_requests": ERROR_REQUESTS_AGG}
 
         # Only consider records from the last window_size seconds.
         q["query"]["bool"]["filter"].append(
