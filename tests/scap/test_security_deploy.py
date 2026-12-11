@@ -7,6 +7,7 @@ import textwrap
 import pytest
 from unittest.mock import patch, MagicMock
 
+from scap import lock as lock_module
 from scap import main as main_module
 from scap import patches as patches_module
 
@@ -303,7 +304,7 @@ class TestDeploySecurityPatchCommand:
         # sync-world gets the log message. The command itself does not announce.
         app.prompt_for_approval_or_exit.assert_called_once()
         app.lock.assert_called_once()
-        assert app.lock.call_args[0][0] == patches_module.BACKPORT_LOCK_FILE
+        assert app.lock.call_args[0][0] == lock_module.BACKPORT_LOCK_FILE
         app.lock_mediawiki_staging.assert_called_once()
         sync_calls = self.sync_calls(app)
         assert len(sync_calls) == 1

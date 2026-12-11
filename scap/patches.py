@@ -13,7 +13,7 @@ from datetime import timedelta, datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
-from scap import cli, utils, git, lint, main
+from scap import cli, utils, git, lint, lock, main
 from scap.phorge_conduit import PhorgeConduit
 from scap.runcmd import gitcmd, FailedCommand
 from scap.utils import BRANCH_RE
@@ -888,9 +888,6 @@ def get_next_patch_number(patches_dir: str) -> str:
 # The patch directories that apply-patches reads (see SecurityPatches._populate)
 SECURITY_PATCH_REPO_RE = re.compile(r"^(core|vendor|(extensions|skins)/[^/]+)$")
 
-# The lock file of "scap backport" (see Backport._do_backport)
-BACKPORT_LOCK_FILE = "/var/lock/scap.backport.lock"
-
 
 @cli.command(
     "deploy-security-patch",
@@ -974,7 +971,7 @@ class DeploySecurityPatch(PatchOperationBase):
         # The staging lock keeps other changes out of /srv/patches while the
         # patches change. Release the staging lock before sync-world, because
         # sync-world gets the same lock.
-        with self.lock(BACKPORT_LOCK_FILE, reason=sync_message):
+        with self.lock(lock.BACKPORT_LOCK_FILE, reason=sync_message):
             with self.lock_mediawiki_staging(reason="Deploying security patches"):
                 self.setup_patch_environment()
                 patches_head_before = git.sha(self.config["patch_path"], "HEAD")
