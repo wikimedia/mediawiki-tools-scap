@@ -859,9 +859,9 @@ def _write_service_catalog(tmp_path) -> Catalog:
               environments:
                 codfw:
                   datacenter: codfw
-                  type: PRODUCTION
-              environment_stages: [DEFAULT]
-              environment_default_stage: DEFAULT
+                  type: production
+              environment_stages: [default]
+              environment_default_stage: default
             """
         )
     )
