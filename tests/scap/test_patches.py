@@ -1637,6 +1637,26 @@ class TestUpdateNextPatches:
             # Should return early without error
             patches_module.update_next_patches(str(patches_dir), logger)
 
+    def test_update_next_patches_main(self, tmp_path):
+        """Test that UpdateNextPatches holds the staging lock."""
+        app = patches_module.UpdateNextPatches("update-next-patches")
+        app.config = {"patch_path": str(tmp_path / "patches"), "umask": 0o022}
+        app.arguments = MagicMock()
+        app.arguments.dry_run = False
+        app.get_logger = MagicMock()
+        app.lock_mediawiki_staging = MagicMock()
+
+        with (
+            patch("os.umask"),
+            patch("scap.patches.update_next_patches") as mock_update,
+        ):
+            app.main([])
+
+        mock_update.assert_called_once_with(
+            str(tmp_path / "patches"), app.get_logger(), False
+        )
+        app.lock_mediawiki_staging.assert_called_once()
+
 
 class TestFinalizeNextPatches:
     """Test FinalizeNextPatches functionality."""
@@ -1649,6 +1669,7 @@ class TestFinalizeNextPatches:
         app.arguments = MagicMock()
         app.arguments.dry_run = False
         app.get_logger = MagicMock()
+        app.lock_mediawiki_staging = MagicMock()
         return app
 
     def test_finalize_next_patches_main(self, finalize_app, tmp_path):
@@ -1670,6 +1691,7 @@ class TestFinalizeNextPatches:
             mock_finalize.assert_called_once_with(
                 str(patches_dir / "next"), finalize_app.get_logger(), False
             )
+            finalize_app.lock_mediawiki_staging.assert_called_once()
 
     @pytest.fixture
     def next_patches_with_gaps(self, tmp_path):

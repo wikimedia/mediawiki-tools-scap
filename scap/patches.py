@@ -1426,7 +1426,8 @@ class UpdateNextPatches(cli.Application):
         os.umask(self.config["umask"])
         logger = self.get_logger()
         patches_dir = self.config["patch_path"]
-        update_next_patches(patches_dir, logger, self.arguments.dry_run)
+        with self.lock_mediawiki_staging(reason="Updating next patches"):
+            update_next_patches(patches_dir, logger, self.arguments.dry_run)
 
 
 @cli.command("finalize-next-patches", primary_deploy_server_only=True)
@@ -1453,7 +1454,8 @@ class FinalizeNextPatches(cli.Application):
         next_patches_dir = os.path.join(patches_dir, "next")
         if not os.path.exists(next_patches_dir):
             raise SystemExit(f"{next_patches_dir} does not exist")
-        finalize_next_patches(next_patches_dir, logger, self.arguments.dry_run)
+        with self.lock_mediawiki_staging(reason="Finalizing next patches"):
+            finalize_next_patches(next_patches_dir, logger, self.arguments.dry_run)
 
 
 class SecurityPatches:
