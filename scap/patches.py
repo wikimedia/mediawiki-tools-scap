@@ -1099,7 +1099,7 @@ class DeploySecurityPatch(PatchOperationBase):
         patches_head_before: str,
         patches_head_after: str,
     ) -> None:
-        """Remove the patch from staging and /srv/patches after a rollback."""
+        """Remove the patch from staging and /srv/patches after a declined or rolled back sync."""
         logger = self.get_logger()
         self._reset_staged_checkouts(staged_heads)
 
