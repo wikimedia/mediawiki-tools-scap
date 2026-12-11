@@ -3,6 +3,7 @@
 """Scap command for applying security patches for the train."""
 import argparse
 import filecmp
+import glob
 import os
 import re
 import shutil
@@ -10,7 +11,6 @@ import subprocess
 import sys
 from collections import defaultdict
 from datetime import timedelta, datetime
-from pathlib import Path
 from typing import Iterator, Optional
 
 from scap import cli, utils, git, lint, lock, main
@@ -845,8 +845,8 @@ def get_tickets_from_content(content: str) -> list[str]:
 
 def fix_subject_line(patch_path: str) -> None:
     """Ensure patch subject line has SECURITY: prefix using regex substitution."""
-    path = Path(patch_path)
-    content = path.read_text()
+    with open(patch_path) as f:
+        content = f.read()
 
     # Matches 'Subject: [PATCH] ...' and captures the actual subject
     pattern = r"(Subject: \[PATCH\] )(.*)"
@@ -865,19 +865,19 @@ def fix_subject_line(patch_path: str) -> None:
     if new_subject != subject:
         # Use a function as the replacement. A replacement string gets escape
         # processing, and a backslash in the subject causes an error.
-        path.write_text(
-            re.sub(pattern, lambda m: m.group(1) + new_subject, content, count=1)
-        )
+        with open(patch_path, "w") as f:
+            f.write(
+                re.sub(pattern, lambda m: m.group(1) + new_subject, content, count=1)
+            )
 
 
 def get_next_patch_number(patches_dir: str) -> str:
     """Get the next available zero-padded patch number."""
-    p = Path(patches_dir)
-    if not p.exists():
-        return "01"
-
     # Find all files starting with two digits followed by a dash
-    patch_files = [f.name for f in p.glob("[0-9][0-9]-*.patch")]
+    patch_files = [
+        os.path.basename(f)
+        for f in glob.glob(os.path.join(patches_dir, "[0-9][0-9]-*.patch"))
+    ]
     if not patch_files:
         return "01"
 
@@ -940,7 +940,8 @@ class DeploySecurityPatch(PatchOperationBase):
         if not os.path.exists(patch_path):
             utils.abort(f"Patch file not found: {patch_path}")
 
-        tickets = get_tickets_from_content(Path(patch_path).read_text())
+        with open(patch_path) as f:
+            tickets = get_tickets_from_content(f.read())
         if not tickets:
             utils.abort('No "Bug: T#####" line found in patch, exiting')
 
