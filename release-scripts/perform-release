@@ -90,6 +90,24 @@ def suggest_new_version(old_version):
     return f"{major}.{minor}.0"
 
 
+def edit_text(text):
+    """
+    Open `text` in the user's git editor and return the edited text.
+    """
+    editor = command_output(["git", "var", "GIT_EDITOR"]).strip()
+
+    with tempfile.NamedTemporaryFile("w", suffix=".changelog", delete=False) as tmp:
+        tmp.write(text)
+
+    try:
+        # Use the shell, as git does. The editor setting can include arguments.
+        run(["sh", "-c", f'{editor} "$@"', editor, tmp.name])
+        with open(tmp.name) as f:
+            return f.read()
+    finally:
+        os.unlink(tmp.name)
+
+
 def generate_changelog(old_version, new_version, user_name, user_email):
     log = command_output(
         [
@@ -110,9 +128,14 @@ def generate_changelog(old_version, new_version, user_name, user_email):
 
 """
 
-    print(f"Proposed new changelog entry:\n{entry}", end="")
-    answer = input("OK to update changelog? ")
-    if answer != "y":
+    while True:
+        print(f"Proposed new changelog entry:\n{entry}", end="")
+        answer = input("OK to update changelog? (y = yes, e = edit, n = abort) ")
+        if answer == "y":
+            break
+        if answer == "e":
+            entry = edit_text(entry).rstrip("\n") + "\n\n"
+            continue
         raise SystemExit("Aborted.")
 
     old_changelog = ""
