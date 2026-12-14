@@ -426,7 +426,7 @@ class DeployPromote(cli.Application):
         along with a description of what the wiki reports.
         """
         try:
-            res = requests.get(check_url)
+            res = requests.get(check_url, headers={"User-Agent": utils.USER_AGENT})
             res.raise_for_status()
             info = res.json()
         except Exception as e:

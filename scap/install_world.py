@@ -169,7 +169,8 @@ class InstallWorld(cli.Application):
                     ["lsb_release", "-cs"], text=True
                 ).strip()
             res = requests.get(
-                f"https://docker-registry.wikimedia.org/v2/repos/releng/scap/{distro}/tags/list"
+                f"https://docker-registry.wikimedia.org/v2/repos/releng/scap/{distro}/tags/list",
+                headers={"User-Agent": utils.USER_AGENT},
             )
             res.raise_for_status()
             versions = [

@@ -38,6 +38,8 @@ import pygments
 import pygments.lexers
 import pygments.formatters
 
+from scap.version import __version__
+
 
 BRANCH_RE_UNANCHORED = re.compile(
     r"(?P<major>\d{1})."
@@ -49,6 +51,9 @@ BRANCH_RE_UNANCHORED = re.compile(
 # BRANCH_RE.search() according to your needs.
 BRANCH_RE = re.compile(rf"{BRANCH_RE_UNANCHORED.pattern}$")
 BRANCH_CUT_PRETEST_BRANCH = "branch_cut_pretest"
+
+# https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy
+USER_AGENT = f"scap/{__version__} (https://wikitech.wikimedia.org/wiki/Scap)"
 
 
 def isclose(a, b, rel_tol=1e-9, abs_tol=0.0):
@@ -1191,7 +1196,9 @@ def get_train_blockers_info(api_url, proxy=None) -> dict:
             return {"current": json.loads(f.read())}
     else:
         proxies = {"http": proxy, "https": proxy} if proxy else None
-        resp = requests.get(api_url, proxies=proxies)
+        resp = requests.get(
+            api_url, proxies=proxies, headers={"User-Agent": USER_AGENT}
+        )
         resp.raise_for_status()
 
         return resp.json()

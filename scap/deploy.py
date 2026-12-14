@@ -622,7 +622,7 @@ class DeployLocal(cli.Application):
     def _get_remote_overrides(self):
         """Grab remote config from git_server."""
         cfg_url = os.path.join(self.server_url, ".git", "DEPLOY_HEAD")
-        r = requests.get(cfg_url)
+        r = requests.get(cfg_url, headers={"User-Agent": utils.USER_AGENT})
         r.raise_for_status()
 
         # Note: Not using safe_load here because the config may

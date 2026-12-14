@@ -71,6 +71,7 @@ class GerritSession(object):
         self.useAuth = use_auth
 
         self.session = Session()
+        self.session.headers["User-Agent"] = utils.USER_AGENT
 
         retries = urllib3.Retry(backoff_factor=1)
         adapter = requests.adapters.HTTPAdapter(max_retries=retries)

@@ -9,6 +9,8 @@ import json
 
 import requests
 
+from scap import utils
+
 
 class PhorgeConduit(object):
     def __init__(self, phorge_url, bot_token, proxy=None):
@@ -22,6 +24,7 @@ class PhorgeConduit(object):
             f"{self.phorge_url}/api/{op}",
             data={"params": json.dumps(data), "output": "json"},
             proxies=self.proxies,
+            headers={"User-Agent": utils.USER_AGENT},
         )
         json_res = res.json()
         if json_res["error_code"]:
