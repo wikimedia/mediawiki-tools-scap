@@ -310,7 +310,7 @@ class TestDeploySecurityPatchCommand:
         assert len(sync_calls) == 1
         sync_cmd = sync_calls[0][0][0]
         assert "--pause-after-testserver-sync" in sync_cmd
-        assert sync_cmd[-1] == "Security patch T12345 deployed for T12345"
+        assert sync_cmd[-1] == "Security patch deployed for T12345"
         assert not app.announce.called
 
     @patch("scap.patches.lint.check_valid_syntax")

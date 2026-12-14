@@ -964,9 +964,7 @@ class DeploySecurityPatch(PatchOperationBase):
 
         self.get_logger().info(f'Will apply patch to versions: {", ".join(versions)}')
 
-        sync_message = (
-            f'Security patch {primary_ticket} deployed for {", ".join(tickets)}'
-        )
+        sync_message = f'Security patch deployed for {", ".join(tickets)}'
 
         # The backport lock keeps backports out until the deployment is done.
         # The staging lock keeps other changes out of /srv/patches while the
