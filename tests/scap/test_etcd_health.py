@@ -1,5 +1,6 @@
 import json
 import socket
+from unittest import mock
 
 import pytest
 import requests
@@ -81,7 +82,15 @@ def app():
     app.setup()
     app.config["thanos_query_url"] = THANOS_URL
     app.config["k8s_clusters"] = "eqiad, codfw"
+    app.metrics = mock.Mock()
     return app
+
+
+def check_outcomes(app) -> list:
+    """Returns the outcome of each recorded etcd health check."""
+    return [
+        c.kwargs["outcome"] for c in app.metrics.etcd_health_checks.inc.call_args_list
+    ]
 
 
 def test_check_etcd_health_disabled_without_url(app, mocker):
@@ -91,6 +100,7 @@ def test_check_etcd_health_disabled_without_url(app, mocker):
     app._check_etcd_health()
 
     get.assert_not_called()
+    assert check_outcomes(app) == []
 
 
 def test_check_etcd_health_skipped_by_force(app, mocker):
@@ -100,6 +110,7 @@ def test_check_etcd_health_skipped_by_force(app, mocker):
     app._check_etcd_health()
 
     get.assert_not_called()
+    assert check_outcomes(app) == ["skipped"]
 
 
 def test_check_etcd_health_healthy(app, mocker):
@@ -109,6 +120,7 @@ def test_check_etcd_health_healthy(app, mocker):
     app._check_etcd_health()
 
     prompt.assert_not_called()
+    assert check_outcomes(app) == ["healthy"]
 
 
 def test_check_etcd_health_unhealthy_exits(app, mocker):
@@ -119,6 +131,8 @@ def test_check_etcd_health_unhealthy_exits(app, mocker):
 
     with pytest.raises(SystemExit):
         app._check_etcd_health()
+
+    assert check_outcomes(app) == ["unhealthy"]
 
 
 def test_check_etcd_health_unhealthy_ignored(app, mocker):
@@ -146,6 +160,7 @@ def test_check_etcd_health_unreachable_retried(app, mocker):
     app._check_etcd_health()
 
     prompt.assert_called_once()
+    assert check_outcomes(app) == ["query-failed", "healthy"]
 
 
 @pytest.mark.parametrize(

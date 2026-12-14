@@ -516,6 +516,7 @@ class AbstractSync(cli.Application):
         logger = self.get_logger()
         if self.arguments.force:
             logger.warning("etcd health check skipped by --force")
+            self.metrics.etcd_health_checks.inc(outcome="skipped")
             return
 
         sites = re.split(r"[,\s]+", self.config["k8s_clusters"].strip())
@@ -528,9 +529,13 @@ class AbstractSync(cli.Application):
                 logger.error(
                     f"Could not query Thanos at {thanos_url}: {etcd_health.describe_error(e)}"
                 )
+                self.metrics.etcd_health_checks.inc(outcome="query-failed")
                 return False
             for problem in problems:
                 logger.error(problem)
+            self.metrics.etcd_health_checks.inc(
+                outcome="unhealthy" if problems else "healthy"
+            )
             return not problems
 
         self.retry_ignore_or_exit("the etcd health check", check)
