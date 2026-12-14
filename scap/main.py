@@ -155,8 +155,6 @@ class AbstractSync(cli.Application):
 
         self.prompt_for_message()
 
-        self._check_etcd_health()
-
         with self.lock_mediawiki_staging(name="sync"):
             scope_arg = self.arguments.scope
             if scope_arg == "*":
@@ -232,6 +230,8 @@ class AbstractSync(cli.Application):
                     self._after_cluster_sync,  # Bare metal php-fpm restarts happen in here
                 ),
             ]
+
+            self._check_etcd_health()
 
             # Record the revisions that a rollback returns to before any stage
             # deploys, so that a failure to record them changes nothing.
