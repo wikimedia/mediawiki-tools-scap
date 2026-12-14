@@ -148,6 +148,9 @@ DEFAULT_CONFIG = {
     # How many replicas each MediaWiki release gets in train-dev, where the
     # replicas of production do not fit. Only train-dev reads this.
     "k8s_traindev_replicas": (int, 1),
+    # Thanos endpoint that sync commands query for etcd health before syncing,
+    # e.g. https://thanos-query.discovery.wmnet. Unset disables the check.
+    "thanos_query_url": (str, None),
     # End settings related to building and deploying mediawiki container image
     # Settings related to "deploy-service"
     # The deployment config of each service that may be deployed with deploy-service

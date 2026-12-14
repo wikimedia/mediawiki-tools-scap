@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import datetime
 import locale
 import os
+import re
 import select
 import socket
 import subprocess
@@ -34,9 +35,12 @@ import time
 from typing import Callable, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
+import requests
+
 import scap.arg as arg
 import scap.checks as checks
 import scap.cli as cli
+import scap.etcd_health as etcd_health
 import scap.lint as lint
 import scap.lock as lock
 import scap.log as log
@@ -150,6 +154,8 @@ class AbstractSync(cli.Application):
         self._assert_auth_sock()
 
         self.prompt_for_message()
+
+        self._check_etcd_health()
 
         with self.lock_mediawiki_staging(name="sync"):
             scope_arg = self.arguments.scope
@@ -501,6 +507,33 @@ class AbstractSync(cli.Application):
         # Compute git version information
         with self.Timer("cache_git_info"):
             self.cache_git_info()
+
+    def _check_etcd_health(self):
+        thanos_url = self.config["thanos_query_url"]
+        if not thanos_url:
+            return
+
+        logger = self.get_logger()
+        if self.arguments.force:
+            logger.warning("etcd health check skipped by --force")
+            return
+
+        sites = re.split(r"[,\s]+", self.config["k8s_clusters"].strip())
+
+        def check() -> bool:
+            logger.info("Checking etcd health")
+            try:
+                problems = etcd_health.find_problems(thanos_url, sites)
+            except (requests.RequestException, ValueError, KeyError) as e:
+                logger.error(
+                    f"Could not query Thanos at {thanos_url}: {etcd_health.describe_error(e)}"
+                )
+                return False
+            for problem in problems:
+                logger.error(problem)
+            return not problems
+
+        self.retry_ignore_or_exit("the etcd health check", check)
 
     def _check_fatals(self):
         logger = self.get_logger()
