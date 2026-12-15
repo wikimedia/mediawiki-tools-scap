@@ -253,6 +253,28 @@ def test_history_counts_requests():
     assert 0 < sum(samples) < len(records)
 
 
+def test_analyze_of_identical_samples(caplog):
+    """Samples that are all the same hold no outlier."""
+    checker = _checker([_dep_config("mw-pretrain", "canary")])
+    checker._fetch_history_counts = lambda history_days: [1] * 8
+
+    with caplog.at_level(logging.INFO):
+        checker.analyze("canaries")
+
+    assert "After removing outliers: #samples: 8" in caplog.text
+    assert "Suggested alert threshold for stage canaries: 1 " in caplog.text
+
+
+def test_analyze_of_a_single_sample(caplog):
+    checker = _checker([_dep_config("mw-pretrain", "canary")])
+    checker._fetch_history_counts = lambda history_days: [4]
+
+    with caplog.at_level(logging.WARNING):
+        checker.analyze("canaries")
+
+    assert "too few to suggest a threshold" in caplog.text
+
+
 def test_analyze_of_a_stage_with_no_target(caplog):
     """A query that names no target reads no sample."""
     checker = _checker([])

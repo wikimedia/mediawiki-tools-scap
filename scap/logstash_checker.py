@@ -173,6 +173,14 @@ class LogstashChecker:
             )
             return
 
+        if len(samples) < 2:
+            self.logger.warning(
+                "Only one window with errors was found for stage %s. "
+                "That is too few to suggest a threshold.",
+                stage,
+            )
+            return
+
         def summarize(samples, description):
             mean = statistics.mean(samples)
             stdev = statistics.stdev(samples)
@@ -224,6 +232,8 @@ class LogstashChecker:
     def _exclude_outliers(self, data, zscore):
         mean = statistics.mean(data)
         stdev = statistics.stdev(data)
+        if stdev == 0:
+            return data, []
         toohigh = mean + stdev * zscore
 
         res = []
