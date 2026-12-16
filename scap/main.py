@@ -38,6 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 import scap.arg as arg
+import scap.canary_comparison as canary_comparison
 import scap.checks as checks
 import scap.cli as cli
 import scap.etcd_health as etcd_health
@@ -932,8 +933,35 @@ class AbstractSync(cli.Application):
             label=label,
         )
 
+    def _canary_comparison(self) -> Optional[canary_comparison.CanaryComparison]:
+        """
+        Returns a comparison of the canary and non-canary releases of each
+        deployed namespace, or None if Kubernetes deployment is not enabled.
+        """
+        if not self.config["deploy_mw_container_image"]:
+            return None
+
+        canary_releases = {}
+        for stage in STAGES:
+            for dep_config in self.k8s_ops.get_stage_dep_configs(stage):
+                releases = canary_releases.setdefault(dep_config.namespace, set())
+                if stage == CANARIES:
+                    releases.add(dep_config.release)
+
+        return canary_comparison.CanaryComparison(
+            canary_releases,
+            self.config["thanos_query_url"],
+            self.config["logstash_url"],
+            self.config["logstash_credentials_file"],
+            self.get_logger(),
+        )
+
     def _run_logstash_checks(
-        self, stage_label: str, checks: list, stage_wait_time: int
+        self,
+        stage_label: str,
+        checks: list,
+        stage_wait_time: int,
+        comparison: Optional[canary_comparison.CanaryComparison] = None,
     ) -> bool:
         """
         Run one or more logstash error rate checks for a deployment stage.
@@ -942,6 +970,8 @@ class AbstractSync(cli.Application):
         :param checks: A list of (LogstashChecker, threshold) tuples. All must pass.
         :param stage_wait_time: Seconds to wait before the checks. Each check counts
             every interval of that time that is as long as its window.
+        :param comparison: Logs a comparison of the canary and non-canary releases
+            after each round of checks, from the start of the stage.
 
         Returns:
             True if all checks pass (possibly after retries), otherwise False
@@ -961,7 +991,7 @@ class AbstractSync(cli.Application):
         )
 
         need_sleep = True
-        last_check_time = time.time()
+        stage_start = last_check_time = time.time()
 
         def test_func() -> bool:
             nonlocal need_sleep, last_check_time
@@ -985,6 +1015,8 @@ class AbstractSync(cli.Application):
                 for checker, threshold in checks:
                     if not checker.check(threshold, span=wait_time):
                         passed = False
+                if comparison:
+                    comparison.log(stage_start, time.time())
                 return passed
             except logstash_checker.CheckServiceError as e:
                 logger.error("The %s error rate checker failed: %s", stage_label, e)
@@ -1021,13 +1053,15 @@ class AbstractSync(cli.Application):
         if self.config["deploy_mw_container_image"]:
             rules = self.k8s_ops.k8s_deployments_config.supervision_rules
 
+        comparison = self._canary_comparison() if stage == CANARIES else None
+
         if rules is None:
             # No supervision configured: preserve legacy behavior.
             checker = self._logstash_checker(
                 self.k8s_ops.get_stage_dep_configs(stage), baremetal_hosts
             )
             return self._run_logstash_checks(
-                stage_label, [(checker, fallback_threshold)], wait_time
+                stage_label, [(checker, fallback_threshold)], wait_time, comparison
             )
 
         deployments_config = self.k8s_ops.k8s_deployments_config
@@ -1071,7 +1105,7 @@ class AbstractSync(cli.Application):
             )
             checks.append((checker, check.threshold))
 
-        return self._run_logstash_checks(stage_label, checks, wait_time)
+        return self._run_logstash_checks(stage_label, checks, wait_time, comparison)
 
     def _run_checkslist(
         self, checkslist: list, timer_name: str, status_msg: str, retry_label: str

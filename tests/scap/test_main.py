@@ -92,7 +92,7 @@ def test_supervise_without_k8s_deployment():
 
     captured = {}
 
-    def fake_run_logstash_checks(stage_label, checks, wait_time):
+    def fake_run_logstash_checks(stage_label, checks, wait_time, comparison):
         captured["checks"] = checks
         captured["wait_time"] = wait_time
         return True
@@ -106,6 +106,7 @@ def test_supervise_without_k8s_deployment():
             baremetal,
         ),
         _run_logstash_checks=fake_run_logstash_checks,
+        _canary_comparison=lambda: None,
     )
 
     result = AbstractSync._supervise(
@@ -135,8 +136,9 @@ def _supervise_stub(commands, commands_ok, calls):
         calls.append(("commands", cmds))
         return commands_ok
 
-    def fake_run_logstash(stage_label, checks, wait_time):
+    def fake_run_logstash(stage_label, checks, wait_time, comparison):
         calls.append(("logstash", checks))
+        calls.append(("comparison", comparison))
         return True
 
     return SimpleNamespace(
@@ -149,6 +151,7 @@ def _supervise_stub(commands, commands_ok, calls):
             window,
         ),
         _run_logstash_checks=fake_run_logstash,
+        _canary_comparison=lambda: "comparison",
     )
 
 
@@ -163,9 +166,81 @@ def test_supervise_runs_commands_before_logstash():
 
     assert result is True
     # Commands run first, then the logstash checks.
-    assert [kind for kind, _ in calls] == ["commands", "logstash"]
+    assert [kind for kind, _ in calls] == ["commands", "logstash", "comparison"]
     assert calls[0][1] == ["httpbb --hosts=x"]
     assert calls[1][1] == [(("checker", "train canaries", 20), 10)]
+    # The canary stage logs the comparison.
+    assert calls[2][1] == "comparison"
+
+
+def test_only_the_canary_stage_logs_the_comparison():
+    from scap.main import AbstractSync
+    from scap.kubernetes import PRODUCTION
+
+    calls = []
+    fake_self = _supervise_stub([], True, calls)
+
+    AbstractSync._supervise(fake_self, PRODUCTION, "production", 150, 20, [])
+
+    assert ("comparison", None) in calls
+
+
+def test_canary_comparison_names_the_canary_releases_of_each_namespace():
+    from types import SimpleNamespace
+    from scap.main import AbstractSync
+    from scap.kubernetes import CANARIES, PRODUCTION, TEST_SERVERS
+
+    def dep_config(namespace, release):
+        return SimpleNamespace(namespace=namespace, release=release)
+
+    stages = {
+        TEST_SERVERS: [dep_config("mw-debug", "pinkunicorn")],
+        CANARIES: [dep_config("mw-web", "canary")],
+        PRODUCTION: [dep_config("mw-web", "main"), dep_config("mw-web", "next")],
+    }
+    fake_self = SimpleNamespace(
+        config={
+            "deploy_mw_container_image": True,
+            "thanos_query_url": "https://thanos.example",
+            "logstash_url": "http://logstash.example",
+            "logstash_credentials_file": None,
+        },
+        k8s_ops=SimpleNamespace(get_stage_dep_configs=lambda stage: stages[stage]),
+        get_logger=lambda: mock.Mock(),
+    )
+
+    comparison = AbstractSync._canary_comparison(fake_self)
+
+    assert comparison.canary_releases == {"mw-debug": set(), "mw-web": {"canary"}}
+
+
+def test_logstash_checks_log_the_comparison_after_the_checks():
+    from types import SimpleNamespace
+    from scap.main import AbstractSync
+
+    events = []
+    checker = SimpleNamespace(
+        window_size=20, check=lambda threshold, span: events.append("check") or True
+    )
+    comparison = SimpleNamespace(
+        log=lambda start, end: events.append(("comparison", end - start))
+    )
+    fake_self = SimpleNamespace(
+        config={"logstash_url": "http://logstash.example"},
+        get_logger=lambda: mock.Mock(),
+        report_status=lambda message, log=False: None,
+        retry_ignore_rollback_or_exit=lambda label, test_func: test_func(),
+    )
+
+    with (
+        mock.patch("time.sleep"),
+        mock.patch("time.time", side_effect=[100, 100, 160, 161]),
+    ):
+        AbstractSync._run_logstash_checks(
+            fake_self, "canary", [(checker, 10)], 60, comparison
+        )
+
+    assert events == ["check", ("comparison", 61)]
 
 
 def test_logstash_checks_wait_for_the_longest_window():

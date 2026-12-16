@@ -17,9 +17,9 @@
     -------------------
 
     Scap sends these clauses: bool with filter, should and must_not; term and
-    terms filters; a range on @timestamp. It asks for these aggregations:
-    composite on @timestamp, date_range on @timestamp, terms, and
-    cardinality. An unsupported clause
+    terms filters; a range on @timestamp, relative to now or in epoch
+    milliseconds. It asks for these aggregations: composite on @timestamp,
+    date_range on @timestamp, terms, and cardinality. An unsupported clause
     raises. A fake must not answer a question that it does not understand.
 """
 
@@ -332,8 +332,19 @@ def _in_range(record, path: str, bounds: dict, now) -> bool:
 
     when = _parse_time(value)
 
+    time_format = bounds.get("format")
+    if time_format not in (None, "epoch_millis"):
+        raise UnsupportedQuery(f"unsupported range format {time_format}")
+
     for key, bound in bounds.items():
-        moment = _parse_relative(bound, now)
+        if key == "format":
+            continue
+        if time_format == "epoch_millis":
+            moment = datetime.datetime.fromtimestamp(
+                bound / 1000, datetime.timezone.utc
+            )
+        else:
+            moment = _parse_relative(bound, now)
         if key == "gte" and when < moment:
             return False
         if key == "lte" and when > moment:
@@ -423,7 +434,9 @@ def _aggregations(aggs: dict, matching: list, now) -> dict:
                 body["date_range"], body.get("aggs", {}), matching, now
             )
         elif "terms" in body:
-            res[name] = _terms_buckets(body["terms"], matching)
+            res[name] = _terms_buckets(
+                body["terms"], body.get("aggs", {}), matching, now
+            )
         elif "cardinality" in body:
             res[name] = _cardinality(body["cardinality"], matching)
         else:
@@ -442,29 +455,37 @@ def _cardinality(cardinality: dict, matching: list) -> dict:
     return {"value": len(values)}
 
 
-def _terms_buckets(terms: dict, matching: list) -> dict:
+def _terms_buckets(terms: dict, aggs: dict, matching: list, now) -> dict:
     """The values of one field, and a count for each. The largest comes first.
 
-    The poller of scap asks for this one.
+    The poller of scap asks for this one, and the canary comparison nests one
+    in another.
     """
     order = terms.get("order", {"_count": "desc"})
     if order != {"_count": "desc"}:
         raise UnsupportedQuery(f"unsupported terms order {order}")
 
-    counts = {}
+    records_by_value = {}
     for record in matching:
         value = _field(record, terms["field"])
         if value is not None:
-            counts[value] = counts.get(value, 0) + 1
+            records_by_value.setdefault(value, []).append(record)
 
-    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    ordered = sorted(
+        records_by_value.items(), key=lambda pair: (-len(pair[1]), pair[0])
+    )
     size = terms.get("size", 10)
 
     return {
         "doc_count_error_upper_bound": 0,
-        "sum_other_doc_count": sum(count for _value, count in ordered[size:]),
+        "sum_other_doc_count": sum(len(records) for _value, records in ordered[size:]),
         "buckets": [
-            {"key": value, "doc_count": count} for value, count in ordered[:size]
+            {
+                "key": value,
+                "doc_count": len(records),
+                **_aggregations(aggs, records, now),
+            }
+            for value, records in ordered[:size]
         ],
     }
 

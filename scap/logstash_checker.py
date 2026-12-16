@@ -116,7 +116,7 @@ class LogstashCheckerCommand(cli.Application):
 def error_records_query(filters: list) -> dict:
     """
     Returns a query for the MediaWiki error records that also match `filters`.
-    The logstash checks count these records.
+    The logstash checks and the canary comparison count these records.
 
     type and level are keyword fields. channel is a text field, so its clause
     names the .keyword subfield.
