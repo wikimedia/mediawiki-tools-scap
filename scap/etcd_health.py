@@ -7,23 +7,7 @@
 """
 import requests
 
-from scap import utils
-
-
-def _query(thanos_url: str, promql: str) -> list:
-    """Returns the result vector of a Prometheus instant query."""
-    resp = requests.get(
-        f"{thanos_url}/api/v1/query",
-        params={"query": promql},
-        headers={"User-Agent": utils.USER_AGENT},
-        timeout=10,
-        verify="/etc/ssl/certs/ca-certificates.crt",
-    )
-    resp.raise_for_status()
-    body = resp.json()
-    if body.get("status") != "success":
-        raise ValueError(f"query {promql!r} returned status {body.get('status')!r}")
-    return body["data"]["result"]
+from scap import thanos
 
 
 def describe_error(error: Exception) -> str:
@@ -105,10 +89,10 @@ def find_problems(thanos_url: str, sites: list) -> list:
     Raises requests.RequestException, ValueError or KeyError when Thanos
     cannot be queried or responds with something unexpected.
     """
-    conf_hosts = _query(
+    conf_hosts = thanos.query(
         thanos_url, 'sum by (site) (up{job="etcd", instance=~"conf.*"})'
     )
-    alerts = _query(
+    alerts = thanos.query(
         thanos_url,
         'ALERTS{alertstate="firing", alertname=~"EtcdReplicationDown|EtcdReplicationLag"}',
     )
