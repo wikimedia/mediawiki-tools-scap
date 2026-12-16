@@ -33,7 +33,7 @@ DEFAULT_CONFIG = {
     "block_deployments": (bool, False),
     "canary_dashboard_url": (str, "https://logstash.wikimedia.org"),
     # Canary stage
-    "canary_wait_time": (int, 60),
+    "canary_wait_time": (int, 120),
     "canary_threshold": (int, 10),
     # Production stage
     "production_wait_time": (int, 20),

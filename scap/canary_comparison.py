@@ -112,9 +112,12 @@ class CanaryComparison:
         Returns the requests per second of each namespace as (canary,
         non-canary), or None and the reason there are none.
         """
-        # Prometheus scrapes the envoy metrics every 30 seconds, and a rate needs
-        # two samples of a series.
-        min_span = 60
+        # Prometheus scrapes the envoy metrics every 30 seconds. A range of at
+        # least four scrape intervals allows for samples that are not yet
+        # ingested and for a failed scrape:
+        # https://grafana.com/docs/grafana/latest/datasources/prometheus/template-variables/#use-__rate_interval
+        # https://www.robustperception.io/what-range-should-i-use-with-rate/
+        min_span = 4 * 30
 
         if not self.thanos_url:
             return None, "thanos_query_url is not set"

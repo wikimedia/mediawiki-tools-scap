@@ -15,7 +15,7 @@ import fake_logstash  # noqa: E402
 NOW = datetime.datetime(2026, 9, 4, 12, 0, 0, tzinfo=datetime.timezone.utc)
 END = NOW.timestamp()
 
-# Requests in the last 60 seconds, by namespace and release.
+# Requests in the last 120 seconds, by namespace and release.
 THANOS_RESULT = [
     {"metric": {"kubernetes_namespace": ns, "release": release}, "value": [END, count]}
     for ns, release, count in [
@@ -54,20 +54,20 @@ def test_each_namespace_is_compared(mocker, caplog):
     comparison, query = _comparison(mocker)
 
     with caplog.at_level(logging.DEBUG):
-        comparison.log(END - 60, END)
+        comparison.log(END - 120, END)
 
     # The fake holds 1 request with errors for the canary release of mw-web,
     # and 3 for its main release.
     assert (
-        "mw-web: requests/s canary 10.0, non-canary 600.0 (canary/non-canary 1.67%); "
+        "mw-web: requests/s canary 5.0, non-canary 300.0 (canary/non-canary 1.67%); "
         "requests with errors canary 1, non-canary 3 (canary/non-canary 33.33%)"
     ) in caplog.text
-    assert "mw-api-ext: requests/s canary 2.0, non-canary 100.0" in caplog.text
+    assert "mw-api-ext: requests/s canary 1.0, non-canary 50.0" in caplog.text
     # One line names every namespace without a canary release.
     assert "No canary release to compare in mw-debug, mw-misc" in caplog.text
 
     promql = query.call_args.args[1]
-    assert "[60s]" in promql
+    assert "[120s]" in promql
     assert 'kubernetes_namespace=~"mw-api-ext|mw-web"' in promql
     assert query.call_args.kwargs == {"time": END, "dedup": True}
 
@@ -112,7 +112,7 @@ def test_a_short_span_has_no_request_rates(mocker, caplog):
         comparison.log(END - 20, END)
 
     assert (
-        "mw-web: requests/s not available (20 seconds is shorter than 60); "
+        "mw-web: requests/s not available (20 seconds is shorter than 120); "
         "requests with errors canary 1, non-canary 3"
     ) in caplog.text
     query.assert_not_called()
@@ -122,7 +122,7 @@ def test_without_a_thanos_url(mocker, caplog):
     comparison, query = _comparison(mocker, thanos_url=None)
 
     with caplog.at_level(logging.DEBUG):
-        comparison.log(END - 60, END)
+        comparison.log(END - 120, END)
 
     assert "requests/s not available (thanos_query_url is not set)" in caplog.text
     query.assert_not_called()
@@ -133,7 +133,7 @@ def test_a_thanos_failure_is_logged(mocker, caplog):
     query.side_effect = requests.ConnectionError("Connection refused")
 
     with caplog.at_level(logging.DEBUG):
-        comparison.log(END - 60, END)
+        comparison.log(END - 120, END)
 
     assert (
         "mw-web: requests/s not available (could not query Thanos: Connection refused); "
@@ -152,10 +152,10 @@ def test_a_release_without_samples_has_no_data(mocker, caplog):
     )
 
     with caplog.at_level(logging.DEBUG):
-        comparison.log(END - 60, END)
+        comparison.log(END - 120, END)
 
     assert (
-        "mw-web: requests/s canary no data, non-canary 600.0 (canary/non-canary n/a); "
+        "mw-web: requests/s canary no data, non-canary 300.0 (canary/non-canary n/a); "
         "requests with errors canary 1, non-canary 3"
     ) in caplog.text
 

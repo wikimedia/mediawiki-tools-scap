@@ -1469,7 +1469,7 @@ class ScapWorld(AbstractSync):
         dest="canary_wait_time",
         type=int,
         help="Define how long new code will run on the "
-        "canary servers (default is 60s)",
+        "canary servers (default is 120s)",
         metavar="<time in secs>",
     )
     @cli.argument(
