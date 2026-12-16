@@ -113,6 +113,26 @@ class LogstashCheckerCommand(cli.Application):
         ).analyze(stage, self.arguments.toohigh)
 
 
+def error_records_query(filters: list) -> dict:
+    """
+    Returns a query for the MediaWiki error records that also match `filters`.
+    The logstash checks count these records.
+
+    type and level are keyword fields. channel is a text field, so its clause
+    names the .keyword subfield.
+    """
+    return {
+        "bool": {
+            "filter": filters
+            + [
+                {"term": {"type": "mediawiki"}},
+                {"terms": {"channel.keyword": ["exception", "error"]}},
+            ],
+            "must_not": [{"terms": {"level": ["DEBUG"]}}],
+        }
+    }
+
+
 def _join_counts(counts) -> str:
     """
     >>> _join_counts([3])
@@ -340,23 +360,12 @@ class LogstashChecker:
         if not targets:
             filters = [{"match_none": {}}]
         else:
-            filters = [
-                {"bool": {"should": targets, "minimum_should_match": 1}},
-                {"term": {"type": "mediawiki"}},
-                {"terms": {"channel.keyword": ["exception", "error"]}},
-            ]
+            filters = [{"bool": {"should": targets, "minimum_should_match": 1}}]
             if self.wiki:
                 # Records without a wiki field do not match.
                 filters.append({"term": {"wiki.keyword": self.wiki}})
 
-        return {
-            "query": {
-                "bool": {
-                    "filter": filters,
-                    "must_not": [{"terms": {"level": ["DEBUG"]}}],
-                }
-            },
-        }
+        return {"query": error_records_query(filters)}
 
     def _fetch_history_counts(self, history_days) -> list:
         """
