@@ -52,7 +52,7 @@ function fail {
 }
 
 function verify_distro {
-  if ! echo "$SUPPORTED_DISTROS" | grep -q "$HOST_DISTRO"; then
+  if ! grep -q "$HOST_DISTRO" <<<"$SUPPORTED_DISTROS"; then
     fail "System's distribution \"$HOST_DISTRO\" not supported by Scap"
   fi
 }
@@ -174,7 +174,7 @@ function verify_user {
 
 function verify_version_tag {
   TAGS_URL="https://$REGISTRY/v2/$SCAP_REPO/$HOST_DISTRO/tags/list"
-  if ! curl -sSf "$TAGS_URL" | jq -r '.tags[]' | grep -v latest | grep -qw "$TAG"; then
+  if ! grep -qw "$TAG" < <(curl -sSf "$TAGS_URL" | jq -r '.tags[]' | grep -v latest); then
     fail "Tag \"$TAG\" is not valid. Please specify an existing numeric version tag, e.g.: 4.131.0"
   fi
 }
