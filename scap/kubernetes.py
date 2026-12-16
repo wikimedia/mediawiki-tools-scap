@@ -1243,8 +1243,9 @@ class LogstashCheck(SupervisionCheck):
     """An error-rate check evaluated against logstash.
 
     `threshold` is the count of requests with errors at or above which the check fails.
-    `window` is the number of seconds, ending when the check runs, that the check counts
-    over. By default the check supervises the targets of its rule's scope at the current
+    `window` is the length in seconds of the intervals the check counts: it counts each
+    interval of the stage's wait (canary_wait_time or production_wait_time) and fails if
+    any one reaches the threshold. By default the check supervises the targets of its rule's scope at the current
     stage; `scope` and `stage` override which deployments it supervises (see
     DeploymentsConfig docstring).
     """
@@ -1336,8 +1337,8 @@ class DeploymentsConfig:
 
     A "commands" check is a list of shell command strings to run (e.g. httpbb invocations).
     A "logstash_check" takes a "threshold" (count of requests with errors), an optional "window"
-    (the number of seconds the check counts over, default 20), and optional "scope" and "stage"
-    overrides. A threshold only makes sense for the window it was computed for, so give
+    (default 20), and optional "scope" and "stage" overrides. The check counts each "window"-second
+    interval of the stage's wait, and fails if any one reaches the threshold. A threshold only makes sense for the window it was computed for, so give
     `scap analyze-logstash --window` the same window. By default a check supervises the
     targets of its rule's scope that were deployed at the current stage. The overrides let a check instead supervise a different scope and/or
     stage - for example, a pretrain canary-stage check can supervise the train production fleet

@@ -18,7 +18,8 @@
 
     Scap sends these clauses: bool with filter, should and must_not; term and
     terms filters; a range on @timestamp. It asks for these aggregations:
-    composite on @timestamp, terms, and cardinality. An unsupported clause
+    composite on @timestamp, date_range on @timestamp, terms, and
+    cardinality. An unsupported clause
     raises. A fake must not answer a question that it does not understand.
 """
 
@@ -404,18 +405,22 @@ def search(request: dict, now=None) -> dict:
     res = _hits_response(request, matching)
 
     if "aggs" in request:
-        res["aggregations"] = _aggregations(request["aggs"], matching)
+        res["aggregations"] = _aggregations(request["aggs"], matching, now)
 
     return res
 
 
-def _aggregations(aggs: dict, matching: list) -> dict:
+def _aggregations(aggs: dict, matching: list, now) -> dict:
     res = {}
 
     for name, body in aggs.items():
         if "composite" in body:
             res[name] = _composite_buckets(
-                body["composite"], body.get("aggs", {}), matching
+                body["composite"], body.get("aggs", {}), matching, now
+            )
+        elif "date_range" in body:
+            res[name] = _date_range_buckets(
+                body["date_range"], body.get("aggs", {}), matching, now
             )
         elif "terms" in body:
             res[name] = _terms_buckets(body["terms"], matching)
@@ -486,7 +491,33 @@ def _hits_response(request: dict, matching: list) -> dict:
     }
 
 
-def _composite_buckets(composite: dict, aggs: dict, matching: list) -> dict:
+def _date_range_buckets(date_range: dict, aggs: dict, matching: list, now) -> dict:
+    """One bucket for each range. A range holds its start and not its end."""
+    if date_range["field"] != "@timestamp":
+        raise UnsupportedQuery(f"unsupported date_range field {date_range['field']}")
+
+    buckets = []
+    for bounds in date_range["ranges"]:
+        start = _parse_relative(bounds["from"], now)
+        end = _parse_relative(bounds["to"], now)
+        records = [
+            record
+            for record in matching
+            if start <= _parse_time(record["@timestamp"]) < end
+        ]
+        buckets.append(
+            {
+                "from": start.timestamp() * 1000,
+                "to": end.timestamp() * 1000,
+                "doc_count": len(records),
+                **_aggregations(aggs, records, now),
+            }
+        )
+
+    return {"buckets": buckets}
+
+
+def _composite_buckets(composite: dict, aggs: dict, matching: list, now) -> dict:
     size = composite["size"]
     after = composite.get("after", {}).get("timestamp")
 
@@ -502,7 +533,7 @@ def _composite_buckets(composite: dict, aggs: dict, matching: list) -> dict:
             {
                 "key": {"timestamp": key},
                 "doc_count": len(records_by_key[key]),
-                **_aggregations(aggs, records_by_key[key]),
+                **_aggregations(aggs, records_by_key[key], now),
             }
             for key in page
         ]

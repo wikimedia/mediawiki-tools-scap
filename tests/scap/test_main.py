@@ -92,8 +92,9 @@ def test_supervise_without_k8s_deployment():
 
     captured = {}
 
-    def fake_run_logstash_checks(stage_label, checks):
+    def fake_run_logstash_checks(stage_label, checks, wait_time):
         captured["checks"] = checks
+        captured["wait_time"] = wait_time
         return True
 
     fake_self = SimpleNamespace(
@@ -107,11 +108,14 @@ def test_supervise_without_k8s_deployment():
         _run_logstash_checks=fake_run_logstash_checks,
     )
 
-    result = AbstractSync._supervise(fake_self, CANARIES, "canary", 10, ["bm-canary"])
+    result = AbstractSync._supervise(
+        fake_self, CANARIES, "canary", 10, 60, ["bm-canary"]
+    )
 
     assert result is True
     # One fallback check: empty k8s targets, bare-metal hosts, fallback threshold.
     assert captured["checks"] == [(("checker", [], ["bm-canary"]), 10)]
+    assert captured["wait_time"] == 60
 
 
 def _supervise_stub(commands, commands_ok, calls):
@@ -131,7 +135,7 @@ def _supervise_stub(commands, commands_ok, calls):
         calls.append(("commands", cmds))
         return commands_ok
 
-    def fake_run_logstash(stage_label, checks):
+    def fake_run_logstash(stage_label, checks, wait_time):
         calls.append(("logstash", checks))
         return True
 
@@ -155,7 +159,7 @@ def test_supervise_runs_commands_before_logstash():
     calls = []
     fake_self = _supervise_stub(["httpbb --hosts=x"], True, calls)
 
-    result = AbstractSync._supervise(fake_self, CANARIES, "canary", 10, [])
+    result = AbstractSync._supervise(fake_self, CANARIES, "canary", 10, 60, [])
 
     assert result is True
     # Commands run first, then the logstash checks.
@@ -170,19 +174,26 @@ def test_logstash_checks_wait_for_the_longest_window():
     from scap.main import AbstractSync
 
     statuses = []
-    checker = SimpleNamespace(window_size=60, check=lambda threshold: True)
+    spans = []
+    checker = SimpleNamespace(
+        window_size=60, check=lambda threshold, span: spans.append(span) or True
+    )
     fake_self = SimpleNamespace(
-        config={"logstash_url": "http://logstash.example", "canary_wait_time": 20},
+        config={"logstash_url": "http://logstash.example"},
         get_logger=lambda: mock.Mock(),
         report_status=lambda message, log=False: statuses.append(message),
         retry_ignore_rollback_or_exit=lambda label, test_func: test_func(),
     )
 
     with mock.patch("time.sleep") as sleep:
-        assert AbstractSync._run_logstash_checks(fake_self, "canary", [(checker, 10)])
+        assert AbstractSync._run_logstash_checks(
+            fake_self, "canary", [(checker, 10)], 20
+        )
 
     assert statuses == ["Waiting 60 seconds for canary traffic..."]
     sleep.assert_called_once_with(60)
+    # The check counts the whole wait.
+    assert spans == [60]
 
 
 def test_supervise_failing_commands_skip_logstash():
@@ -192,7 +203,7 @@ def test_supervise_failing_commands_skip_logstash():
     calls = []
     fake_self = _supervise_stub(["httpbb --hosts=x"], False, calls)
 
-    result = AbstractSync._supervise(fake_self, CANARIES, "canary", 10, [])
+    result = AbstractSync._supervise(fake_self, CANARIES, "canary", 10, 60, [])
 
     assert result is False
     # Commands failed, so the logstash checks are never run.

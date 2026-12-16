@@ -54,9 +54,10 @@ def _recent(namespace=None, release=None, wiki=None) -> int:
 
 
 def _count(checker) -> int:
-    """How many requests with errors one check counts."""
+    """How many requests with errors one check counts in its last window."""
     response = fake_logstash.search(checker._build_query(), NOW)
-    return response["aggregations"]["error_requests"]["value"]
+    (bucket,) = response["aggregations"]["intervals"]["buckets"]
+    return bucket["error_requests"]["value"]
 
 
 def _namespaces_reached(checker) -> dict:
@@ -174,7 +175,7 @@ def test_a_count_at_the_threshold_fails(caplog):
 def test_a_check_counts_requests():
     """The errors of one request count once."""
     checker = _checker([_dep_config("mw-web", "main")])
-    assert checker._build_query()["aggs"] == {
+    assert checker._build_query()["aggs"]["intervals"]["aggs"] == {
         "error_requests": {"cardinality": {"field": "reqId.keyword"}}
     }
 
@@ -184,6 +185,70 @@ def test_a_check_counts_requests():
 
     assert checker.check(requests + 1) is True
     assert checker.check(requests) is False
+
+
+def test_a_check_counts_each_interval_of_its_span():
+    checker = _checker([_dep_config("mw-web", "main")])
+
+    ranges = checker._build_query(3)["aggs"]["intervals"]["date_range"]["ranges"]
+
+    assert ranges == [
+        {"from": "now-60s", "to": "now-40s"},
+        {"from": "now-40s", "to": "now-20s"},
+        {"from": "now-20s", "to": "now"},
+    ]
+
+
+def _intervals_response(request_counts):
+    """A response whose intervals hold these counts of requests with errors."""
+    return {
+        "hits": {"total": {"value": sum(request_counts), "relation": "eq"}, "hits": []},
+        "aggregations": {
+            "intervals": {
+                "buckets": [
+                    {
+                        "from": index,
+                        "doc_count": count,
+                        "error_requests": {"value": count},
+                    }
+                    for index, count in enumerate(request_counts)
+                ]
+            }
+        },
+    }
+
+
+def test_one_interval_at_the_threshold_fails(caplog):
+    checker = _checker([_dep_config("mw-web", "main")], label="train canaries")
+    checker.logstash.run_query = lambda query: _intervals_response([3, 12, 0])
+
+    with caplog.at_level(logging.INFO):
+        assert checker.check(10, span=60) is False
+
+    assert (
+        "counted 3, 12 and 0 request(s) with errors for "
+        "train canaries in the 3 consecutive 20-second intervals of the last 60 seconds"
+    ) in caplog.text
+
+
+def test_every_interval_below_the_threshold_passes():
+    checker = _checker([_dep_config("mw-web", "main")])
+    checker.logstash.run_query = lambda query: _intervals_response([9, 9, 9])
+
+    assert checker.check(10, span=60) is True
+
+
+def test_a_span_counts_the_recent_records_in_its_last_interval():
+    """The fake puts the recent records 5 seconds back, so only the last interval holds them."""
+    checker = _checker([_dep_config("mw-web", "main")])
+    response = fake_logstash.search(checker._build_query(3), NOW)
+
+    counts = [
+        bucket["error_requests"]["value"]
+        for bucket in response["aggregations"]["intervals"]["buckets"]
+    ]
+
+    assert counts == [0, 0, _count(checker)]
 
 
 def test_a_release_of_another_stage_is_left_out():

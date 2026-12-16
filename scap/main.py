@@ -932,12 +932,16 @@ class AbstractSync(cli.Application):
             label=label,
         )
 
-    def _run_logstash_checks(self, stage_label: str, checks: list) -> bool:
+    def _run_logstash_checks(
+        self, stage_label: str, checks: list, stage_wait_time: int
+    ) -> bool:
         """
         Run one or more logstash error rate checks for a deployment stage.
 
         :param stage_label: Human-readable label for status messages ("canary", "production")
         :param checks: A list of (LogstashChecker, threshold) tuples. All must pass.
+        :param stage_wait_time: Seconds to wait before the checks. Each check counts
+            every interval of that time that is as long as its window.
 
         Returns:
             True if all checks pass (possibly after retries), otherwise False
@@ -953,8 +957,7 @@ class AbstractSync(cli.Application):
         # A check counts errors over its whole window, so a shorter wait would
         # count errors from before the deployment.
         wait_time = max(
-            [self.config["canary_wait_time"]]
-            + [checker.window_size for checker, _threshold in checks]
+            [stage_wait_time] + [checker.window_size for checker, _threshold in checks]
         )
 
         need_sleep = True
@@ -980,7 +983,7 @@ class AbstractSync(cli.Application):
                 # Run every check so that all failures are surfaced, not just the first.
                 passed = True
                 for checker, threshold in checks:
-                    if not checker.check(threshold):
+                    if not checker.check(threshold, span=wait_time):
                         passed = False
                 return passed
             except logstash_checker.CheckServiceError as e:
@@ -998,6 +1001,7 @@ class AbstractSync(cli.Application):
         stage: str,
         stage_label: str,
         fallback_threshold: int,
+        wait_time: int,
         baremetal_hosts: Optional[List[str]] = None,
     ) -> bool:
         """
@@ -1023,7 +1027,7 @@ class AbstractSync(cli.Application):
                 self.k8s_ops.get_stage_dep_configs(stage), baremetal_hosts
             )
             return self._run_logstash_checks(
-                stage_label, [(checker, fallback_threshold)]
+                stage_label, [(checker, fallback_threshold)], wait_time
             )
 
         deployments_config = self.k8s_ops.k8s_deployments_config
@@ -1067,7 +1071,7 @@ class AbstractSync(cli.Application):
             )
             checks.append((checker, check.threshold))
 
-        return self._run_logstash_checks(stage_label, checks)
+        return self._run_logstash_checks(stage_label, checks, wait_time)
 
     def _run_checkslist(
         self, checkslist: list, timer_name: str, status_msg: str, retry_label: str
@@ -1125,6 +1129,7 @@ class AbstractSync(cli.Application):
             CANARIES,
             "canary",
             self.config["canary_threshold"],
+            self.config["canary_wait_time"],
             baremetal_hosts,
         )
 
@@ -1134,6 +1139,7 @@ class AbstractSync(cli.Application):
             PRODUCTION,
             "production",
             self.config["production_error_threshold"],
+            self.config["production_wait_time"],
             baremetal_hosts,
         )
 
@@ -1429,7 +1435,7 @@ class ScapWorld(AbstractSync):
         dest="canary_wait_time",
         type=int,
         help="Define how long new code will run on the "
-        "canary servers (default is 20s)",
+        "canary servers (default is 60s)",
         metavar="<time in secs>",
     )
     @cli.argument(

@@ -32,8 +32,11 @@ DEFAULT_CONFIG = {
     "beta_only_config_files": (str, ""),
     "block_deployments": (bool, False),
     "canary_dashboard_url": (str, "https://logstash.wikimedia.org"),
+    # Canary stage
+    "canary_wait_time": (int, 60),
     "canary_threshold": (int, 10),
-    "canary_wait_time": (int, 20),
+    # Production stage
+    "production_wait_time": (int, 20),
     "production_error_threshold": (int, 150),
     # These two keys contain check commands executed against the bare-metal and k8s deployments
     # of mediawiki following the testservers-stage update. Each may contain multiple independent

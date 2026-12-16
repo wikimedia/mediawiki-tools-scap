@@ -113,6 +113,18 @@ class LogstashCheckerCommand(cli.Application):
         ).analyze(stage, self.arguments.toohigh)
 
 
+def _join_counts(counts) -> str:
+    """
+    >>> _join_counts([3])
+    '3'
+    >>> _join_counts([3, 0, 2])
+    '3, 0 and 2'
+    """
+    if len(counts) == 1:
+        return str(counts[0])
+    return ", ".join(str(count) for count in counts[:-1]) + f" and {counts[-1]}"
+
+
 class LogstashChecker:
     def __init__(
         self,
@@ -135,29 +147,42 @@ class LogstashChecker:
         self.label = label
         self.logstash = logstash.Logstash(logstash_url, logger, credentials_file)
 
-    def check(self, threshold) -> bool:
+    def check(self, threshold, span=None) -> bool:
         """
-        Returns True if fewer than `threshold` requests logged an error in the
-        last self.window_size seconds. Otherwise logs the top 5 errors and
-        returns False.
+        Returns True if fewer than `threshold` requests logged an error in each
+        self.window_size-second interval of the last `span` seconds. Otherwise
+        logs the top 5 errors and returns False.
+
+        With a window of 20 and a span of 60, it counts the intervals that
+        start 60, 40 and 20 seconds ago. Without a span, it counts only the
+        last window.
 
         One request can log many errors, so the check counts requests. A single
         request once logged 103 errors in one 20-second window (T435419).
         """
-        q = self._build_query()
-        r = self.logstash.run_query(q)
+        intervals = max(1, (span or 0) // self.window_size)
+        r = self.logstash.run_query(self._build_query(intervals))
 
-        hits_total = r["hits"]["total"]
-        assert hits_total["relation"] in ["eq", "gte"]
-        count = r["aggregations"]["error_requests"]["value"]
+        assert r["hits"]["total"]["relation"] in ["eq", "gte"]
+        buckets = sorted(
+            r["aggregations"]["intervals"]["buckets"], key=lambda b: b["from"]
+        )
+        request_counts = [bucket["error_requests"]["value"] for bucket in buckets]
 
         targets = f" for {self.label}" if self.label else ""
+        if intervals == 1:
+            where = f"in the last {self.window_size} seconds"
+        else:
+            where = (
+                f"in the {intervals} consecutive {self.window_size}-second intervals "
+                f"of the last {intervals * self.window_size} seconds"
+            )
         prefix = (
-            f"Logstash checker counted {count} request(s) with errors "
-            f"({hits_total['value']} error(s)){targets} in the last {self.window_size} seconds"
+            f"Logstash checker counted {_join_counts(request_counts)} request(s) "
+            f"with errors{targets} {where}"
         )
 
-        if count >= threshold:
+        if max(request_counts) >= threshold:
             self.logger.error("%s. The threshold is %d.", prefix, threshold)
             self._summarize_errors(r)
             return False
@@ -393,24 +418,42 @@ class LogstashChecker:
 
         return counts
 
-    def _build_query(self) -> dict:
+    def _build_query(self, intervals=1) -> dict:
+        """
+        Returns a query for the last `intervals` windows, with a count of
+        requests with errors in each window.
+        """
         q = self._build_base_query()
 
         # Return up to 500 log records
         q["size"] = 500
-        q["aggs"] = {"error_requests": ERROR_REQUESTS_AGG}
 
-        # Only consider records from the last window_size seconds.
         q["query"]["bool"]["filter"].append(
             {
                 "range": {
                     "@timestamp": {
                         "lte": "now",
-                        "gte": f"now-{self.window_size}s",
+                        "gte": f"now-{intervals * self.window_size}s",
                     }
                 },
             },
         )
+
+        def moment(windows_ago):
+            return f"now-{windows_ago * self.window_size}s" if windows_ago else "now"
+
+        q["aggs"] = {
+            "intervals": {
+                "date_range": {
+                    "field": "@timestamp",
+                    "ranges": [
+                        {"from": moment(ago), "to": moment(ago - 1)}
+                        for ago in range(intervals, 0, -1)
+                    ],
+                },
+                "aggs": {"error_requests": ERROR_REQUESTS_AGG},
+            }
+        }
 
         return q
 
