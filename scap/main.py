@@ -53,7 +53,14 @@ import scap.tasks as tasks
 import scap.utils as utils
 import scap.version as scapversion
 from scap import ansi, history
-from scap.kubernetes import K8sOps, TEST_SERVERS, CANARIES, PRODUCTION, STAGES
+from scap.kubernetes import (
+    K8sOps,
+    TEST_SERVERS,
+    CANARIES,
+    PRODUCTION,
+    STAGES,
+    LOGSTASH_CHECK_DEFAULT_WINDOW,
+)
 
 ROLLED_BACK_STATUS = 3
 
@@ -908,10 +915,16 @@ class AbstractSync(cli.Application):
         self.output_line(f"Result: {result}")
         self.output_line("See the job log for detailed error information.")
 
-    def _logstash_checker(self, dep_configs, baremetal_hosts, label=None):
+    def _logstash_checker(
+        self,
+        dep_configs,
+        baremetal_hosts,
+        label=None,
+        window=LOGSTASH_CHECK_DEFAULT_WINDOW,
+    ):
         return logstash_checker.LogstashChecker(
             self.config["logstash_url"],
-            self.config["canary_wait_time"],
+            window,
             dep_configs,
             baremetal_hosts or [],
             self.get_logger(),
@@ -937,19 +950,24 @@ class AbstractSync(cli.Application):
             )
             return True
 
-        canary_wait_time = self.config["canary_wait_time"]
+        # A check counts errors over its whole window, so a shorter wait would
+        # count errors from before the deployment.
+        wait_time = max(
+            [self.config["canary_wait_time"]]
+            + [checker.window_size for checker, _threshold in checks]
+        )
 
         need_sleep = True
         last_check_time = time.time()
 
         def test_func() -> bool:
             nonlocal need_sleep, last_check_time
-            # Ensure that at least `canary_wait_time` seconds have elapsed
+            # Ensure that at least `wait_time` seconds have elapsed
             # since the last check, unless there was previously a logstash_checker.CheckServiceError,
             # in which case we skip the wait.
             if need_sleep:
                 time_since_last_check = time.time() - last_check_time
-                wait_remaining = round(canary_wait_time - time_since_last_check)
+                wait_remaining = round(wait_time - time_since_last_check)
                 if wait_remaining > 0:
                     self.report_status(
                         f"Waiting {wait_remaining} seconds for {stage_label} traffic...",
@@ -1042,7 +1060,10 @@ class AbstractSync(cli.Application):
                 check.scope, check.stage
             )
             checker = self._logstash_checker(
-                dep_configs, [], label=f"{check.scope} {check.stage}"
+                dep_configs,
+                [],
+                label=f"{check.scope} {check.stage}",
+                window=check.window,
             )
             checks.append((checker, check.threshold))
 

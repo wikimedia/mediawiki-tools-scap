@@ -41,6 +41,14 @@ class LogstashCheckerCommand(cli.Application):
         "bare-metal hosts too.",
     )
     @cli.argument(
+        "--window",
+        type=int,
+        default=kubernetes.LOGSTASH_CHECK_DEFAULT_WINDOW,
+        metavar="SECONDS",
+        help="Count errors in windows of this many seconds, as a logstash_check "
+        "with this window does (default: %(default)s)",
+    )
+    @cli.argument(
         "--wiki",
         help="Count only errors reported for this wiki (e.g. 'testwiki')",
     )
@@ -92,11 +100,11 @@ class LogstashCheckerCommand(cli.Application):
 
         logger.info(
             f"Analyzing logstash history for {targets_description}, "
-            f"wiki: {wiki or '(all)'}"
+            f"wiki: {wiki or '(all)'}, window: {self.arguments.window}s"
         )
         logstash_checker.LogstashChecker(
             self.config["logstash_url"],
-            self.config["canary_wait_time"],
+            self.arguments.window,
             dep_configs,
             baremetal_hosts,
             logger,

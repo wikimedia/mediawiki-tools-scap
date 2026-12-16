@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pytest
 from scap import cli, history
 
@@ -137,7 +139,11 @@ def _supervise_stub(commands, commands_ok, calls):
         config={"deploy_mw_container_image": True},
         k8s_ops=SimpleNamespace(k8s_deployments_config=dep_conf),
         _run_command_checks=fake_run_commands,
-        _logstash_checker=lambda dep_configs, baremetal, label: ("checker", label),
+        _logstash_checker=lambda dep_configs, baremetal, label, window: (
+            "checker",
+            label,
+            window,
+        ),
         _run_logstash_checks=fake_run_logstash,
     )
 
@@ -155,7 +161,28 @@ def test_supervise_runs_commands_before_logstash():
     # Commands run first, then the logstash checks.
     assert [kind for kind, _ in calls] == ["commands", "logstash"]
     assert calls[0][1] == ["httpbb --hosts=x"]
-    assert calls[1][1] == [(("checker", "train canaries"), 10)]
+    assert calls[1][1] == [(("checker", "train canaries", 20), 10)]
+
+
+def test_logstash_checks_wait_for_the_longest_window():
+    """A wait shorter than a check's window would count errors from before the deployment."""
+    from types import SimpleNamespace
+    from scap.main import AbstractSync
+
+    statuses = []
+    checker = SimpleNamespace(window_size=60, check=lambda threshold: True)
+    fake_self = SimpleNamespace(
+        config={"logstash_url": "http://logstash.example", "canary_wait_time": 20},
+        get_logger=lambda: mock.Mock(),
+        report_status=lambda message, log=False: statuses.append(message),
+        retry_ignore_rollback_or_exit=lambda label, test_func: test_func(),
+    )
+
+    with mock.patch("time.sleep") as sleep:
+        assert AbstractSync._run_logstash_checks(fake_self, "canary", [(checker, 10)])
+
+    assert statuses == ["Waiting 60 seconds for canary traffic..."]
+    sleep.assert_called_once_with(60)
 
 
 def test_supervise_failing_commands_skip_logstash():

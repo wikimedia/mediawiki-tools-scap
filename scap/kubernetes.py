@@ -67,6 +67,10 @@ _DEFAULT_IMAGE_KIND = "image"
 # The scope assigned to a deployment target when none is specified.
 _DEFAULT_SCOPE = "train"
 
+# The window, in seconds, that a logstash check counts errors over when it does
+# not name one. The thresholds in use were computed for 20-second windows.
+LOGSTASH_CHECK_DEFAULT_WINDOW = 20
+
 
 @dataclass
 class _HelmfileReleaseValues:
@@ -1238,15 +1242,17 @@ class SupervisionCheck:
 class LogstashCheck(SupervisionCheck):
     """An error-rate check evaluated against logstash.
 
-    `threshold` is the count of requests with errors at or above which the check fails. By default
-    the check supervises the targets of its rule's scope at the current stage;
-    `scope` and `stage` override which deployments it supervises (see DeploymentsConfig
-    docstring).
+    `threshold` is the count of requests with errors at or above which the check fails.
+    `window` is the number of seconds, ending when the check runs, that the check counts
+    over. By default the check supervises the targets of its rule's scope at the current
+    stage; `scope` and `stage` override which deployments it supervises (see
+    DeploymentsConfig docstring).
     """
 
     threshold: int
     scope: Optional[str] = None
     stage: Optional[str] = None
+    window: int = LOGSTASH_CHECK_DEFAULT_WINDOW
 
 
 @dataclass
@@ -1329,9 +1335,11 @@ class DeploymentsConfig:
         latter measure reflects the traffic the commands generated.
 
     A "commands" check is a list of shell command strings to run (e.g. httpbb invocations).
-    A "logstash_check" takes a "threshold" (count of requests with errors) and optional "scope" and "stage"
-    overrides. By default a check supervises the targets of its rule's scope that were deployed
-    at the current stage. The overrides let a check instead supervise a different scope and/or
+    A "logstash_check" takes a "threshold" (count of requests with errors), an optional "window"
+    (the number of seconds the check counts over, default 20), and optional "scope" and "stage"
+    overrides. A threshold only makes sense for the window it was computed for, so give
+    `scap analyze-logstash --window` the same window. By default a check supervises the
+    targets of its rule's scope that were deployed at the current stage. The overrides let a check instead supervise a different scope and/or
     stage - for example, a pretrain canary-stage check can supervise the train production fleet
     as a guardrail:
 
@@ -1572,6 +1580,7 @@ class DeploymentsConfig:
                             threshold=check.threshold,
                             scope=check.scope or rule.scope,
                             stage=check.stage or stage,
+                            window=check.window,
                         )
                         if resolved_check not in resolved:
                             resolved.append(resolved_check)
@@ -1782,10 +1791,17 @@ class DeploymentsConfig:
                 raise InvalidDeploymentsConfig(
                     f'logstash_check for scope "{scope}" is missing a threshold'
                 )
+            window = params.get("window", LOGSTASH_CHECK_DEFAULT_WINDOW)
+            if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+                raise InvalidDeploymentsConfig(
+                    f'logstash_check for scope "{scope}" has a window of {window!r}; '
+                    "it must be a positive number of seconds"
+                )
             return LogstashCheck(
                 threshold=params["threshold"],
                 scope=params.get("scope"),
                 stage=params.get("stage"),
+                window=window,
             )
 
         if check_type == "commands":

@@ -425,6 +425,29 @@ def test_resolve_logstash_checks_respects_deployed_scope():
     ]
 
 
+def test_resolve_logstash_checks_window():
+    """A check without a window counts over the default window."""
+    parsed = _parse(
+        "deployment_targets:\n"
+        "  - namespace: mw-web\n"
+        "    releases:\n"
+        "      main: {}\n"
+        "    mw_flavour: publish\n"
+        "    web_flavour: webserver\n"
+        "supervision_rules:\n"
+        "  - scope: train\n"
+        "    stages:\n"
+        "      production:\n"
+        "        - logstash_check: {threshold: 150}\n"
+        "        - logstash_check: {threshold: 300, window: 60}\n"
+    )
+
+    assert parsed.resolve_logstash_checks("production") == [
+        LogstashCheck(threshold=150, scope="train", stage="production", window=20),
+        LogstashCheck(threshold=300, scope="train", stage="production", window=60),
+    ]
+
+
 def test_resolve_logstash_checks_without_rules():
     parsed = _parse(
         """
@@ -512,6 +535,10 @@ def test_map_format_requires_deployment_targets():
         "supervision_rules:\n  - scope: train\n    stages:\n      testservers:\n        - commands: {cmd: x}\n",
         # logstash_check is not supported at the testservers stage
         "supervision_rules:\n  - scope: train\n    stages:\n      testservers:\n        - logstash_check: {threshold: 1}\n",
+        # A window must be a positive number of seconds
+        "supervision_rules:\n  - scope: train\n    stages:\n      canaries:\n        - logstash_check: {threshold: 1, window: 0}\n",
+        "supervision_rules:\n  - scope: train\n    stages:\n      canaries:\n        - logstash_check: {threshold: 1, window: '60'}\n",
+        "supervision_rules:\n  - scope: train\n    stages:\n      canaries:\n        - logstash_check: {threshold: 1, window: true}\n",
     ],
 )
 def test_invalid_supervision_rules_rejected(rules):
