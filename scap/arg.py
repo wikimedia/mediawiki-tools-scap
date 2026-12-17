@@ -297,7 +297,13 @@ def get_global_parser():
          \nnot all commands are affected by every global argument."
     group = parser.add_argument_group(title, desc)
 
-    default_loglevel = os.getenv("SCAP_LOG_LEVEL", logging.INFO)
+    # A level name or number, e.g. "DEBUG" or "10"
+    env_loglevel = os.getenv("SCAP_LOG_LEVEL", "INFO")
+    default_loglevel = (
+        int(env_loglevel)
+        if env_loglevel.isdigit()
+        else logging.getLevelName(env_loglevel.upper())
+    )
 
     group.add_argument(
         "-c",

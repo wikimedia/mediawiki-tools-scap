@@ -101,6 +101,13 @@ def test_verbose(app):
     pass
 
 
+@pytest.mark.parametrize("env_loglevel", ["DEBUG", "debug", "10"])
+def test_scap_log_level(monkeypatch, env_loglevel):
+    monkeypatch.setenv("SCAP_LOG_LEVEL", env_loglevel)
+    args = arg.build_parser().parse_args(["sync-world"])
+    assert args.loglevel == logging.DEBUG
+
+
 def test_get_duration(app):
     assert app.start == 0
     with mock.patch("time.time") as t:
