@@ -1,3 +1,19 @@
+scap (4.322.0)
+
+  * kubernetes.py: Count same-named Deployments of each namespace separately
+  * CI: Build each distribution with one set of blubber variants
+  * logstash_checker.py: Shorten the result line
+  * arg.py: Give each command its own copy of the global arguments
+  * arg.py: Make `SCAP_LOG_LEVEL` work
+  * logstash_checker.py: Build the error record query in one function
+  * thanos: Move the Thanos query helper out of etcd_health.py
+  * logstash: Check every interval of a longer canary wait
+  * logstash: Give each logstash_check its own window
+  * web: Update semver to 5.7.3
+  * install_local_version.sh: Avoid grep -q at the end of a pipeline
+
+ -- Ahmon Dancy <adancy@wikimedia.org>  Thu, 17 Dec 2026 13:32:22 -0800
+
 scap (4.321.1)
 
   * logstash_checker.py: Handle a history of identical samples
