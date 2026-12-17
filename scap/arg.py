@@ -252,8 +252,6 @@ def build_parser():
     """Build an argument parser for all ``cli.Application``'s."""
     parser = ScapArgParser(formatter_class=ScapHelpFormatter)
 
-    global_parser = get_global_parser()
-
     desc = "Available scap commands are listed below. \
     For help with a particular command, run `scap <command> -h`"
 
@@ -265,8 +263,11 @@ def build_parser():
     )
     cmds = COMMAND_REGISTRY
 
+    # Each command gets its own copy of the global arguments. With a shared
+    # copy, the "resolve" conflict handler would remove `-v` from `--verbose`
+    # of every command after install-world, which uses `-v` for `--version`.
     for cmd in sorted(cmds.values(), key=lambda x: x["name"]):
-        build_subparser(cmd, subparsers, global_parser)
+        build_subparser(cmd, subparsers, get_global_parser())
 
     return parser
 

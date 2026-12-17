@@ -101,6 +101,17 @@ def test_verbose(app):
     pass
 
 
+@pytest.mark.parametrize("command", ["deploy", "sync-world"])
+def test_v_is_verbose(command):
+    args = arg.build_parser().parse_args([command, "-v"])
+    assert args.loglevel == logging.DEBUG
+
+
+def test_install_world_v_is_version():
+    args = arg.build_parser().parse_args(["install-world", "-v", "4.321.1"])
+    assert args.version == "4.321.1"
+
+
 @pytest.mark.parametrize("env_loglevel", ["DEBUG", "debug", "10"])
 def test_scap_log_level(monkeypatch, env_loglevel):
     monkeypatch.setenv("SCAP_LOG_LEVEL", env_loglevel)
