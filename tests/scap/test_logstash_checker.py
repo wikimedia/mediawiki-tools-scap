@@ -157,7 +157,7 @@ def test_the_log_line_names_the_label(caplog):
     with caplog.at_level(logging.INFO):
         checker.check(1000)
 
-    assert " for train canaries in the last" in caplog.text
+    assert "Requests with errors for train canaries, per 20s: [" in caplog.text
 
 
 def test_a_count_at_the_threshold_fails(caplog):
@@ -226,8 +226,8 @@ def test_one_interval_at_the_threshold_fails(caplog):
         assert checker.check(10, span=60) is False
 
     assert (
-        "counted 3, 12 and 0 request(s) with errors for "
-        "train canaries in the 3 consecutive 20-second intervals of the last 60 seconds"
+        "Requests with errors for train canaries, per 20s: [3, 12, 0]. "
+        "The threshold is 10."
     ) in caplog.text
 
 

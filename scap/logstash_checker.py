@@ -133,18 +133,6 @@ def error_records_query(filters: list) -> dict:
     }
 
 
-def _join_counts(counts) -> str:
-    """
-    >>> _join_counts([3])
-    '3'
-    >>> _join_counts([3, 0, 2])
-    '3, 0 and 2'
-    """
-    if len(counts) == 1:
-        return str(counts[0])
-    return ", ".join(str(count) for count in counts[:-1]) + f" and {counts[-1]}"
-
-
 class LogstashChecker:
     def __init__(
         self,
@@ -190,16 +178,8 @@ class LogstashChecker:
         request_counts = [bucket["error_requests"]["value"] for bucket in buckets]
 
         targets = f" for {self.label}" if self.label else ""
-        if intervals == 1:
-            where = f"in the last {self.window_size} seconds"
-        else:
-            where = (
-                f"in the {intervals} consecutive {self.window_size}-second intervals "
-                f"of the last {intervals * self.window_size} seconds"
-            )
         prefix = (
-            f"Logstash checker counted {_join_counts(request_counts)} request(s) "
-            f"with errors{targets} {where}"
+            f"Requests with errors{targets}, per {self.window_size}s: {request_counts}"
         )
 
         if max(request_counts) >= threshold:
