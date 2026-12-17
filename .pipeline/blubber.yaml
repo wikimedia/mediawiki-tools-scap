@@ -121,6 +121,9 @@ variants:
 
   binary-dist:
     base: docker-registry.wikimedia.org/bookworm
+    # install_local_version.sh runs `docker create` on this image, which needs a command.
+    # The named build context drops the Cmd of the base image.
+    entrypoint: [/bin/bash]
     copies:
       - from: binary-dist-build
         source: /srv/app/wheels
