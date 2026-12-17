@@ -319,8 +319,11 @@ def monitor_release(
             # rollout that k8s finished (T415839).
             return (False, None, False)
 
+        # The kubeconfig and the name together identify a Deployment. The name
+        # alone does not: the shellbox and shellbox-media namespaces each have
+        # a Deployment named "shellbox-main".
         for name, (available, _, _) in counts.items():
-            report_queue.put((name, available))
+            report_queue.put(((kubeconfig, name), available))
 
         return (
             all(complete for _, complete, _ in counts.values()),
@@ -388,8 +391,8 @@ def replica_progress(
 ):
     """Reports the progress of a deployment, as its pods become available.
 
-    Yields a queue. A monitor puts a (deployment name, available replicas) pair
-    on it, and the reporter shows the sum of the last value of each deployment.
+    Yields a queue. A monitor puts a (deployment, available replicas) pair on
+    it, and the reporter shows the sum of the last value of each deployment.
     Yields None when no replica is expected, because there is nothing to report.
     """
     if expected_replicas <= 0:

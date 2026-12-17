@@ -1561,7 +1561,11 @@ def test_monitor_release_reports_until_the_replicas_arrive(monkeypatch):
         pass
 
     # The report of the last pod arrives one time, and not two.
-    assert list(reports.queue) == [("main", 1), ("main", 2), ("main", 3)]
+    assert list(reports.queue) == [
+        (("/etc/kubernetes/a", "main"), 1),
+        (("/etc/kubernetes/a", "main"), 2),
+        (("/etc/kubernetes/a", "main"), 3),
+    ]
     assert seen[-1] is True
 
 
@@ -1589,7 +1593,28 @@ def test_monitor_release_waits_while_k8s_works_on_the_rollout(monkeypatch):
     ):
         pass
 
-    assert list(reports.queue)[-1] == ("main", 3)
+    assert list(reports.queue)[-1] == (("/etc/kubernetes/a", "main"), 3)
+
+
+def test_monitor_release_of_deployments_of_the_same_name(monkeypatch):
+    """Two namespaces with a "shellbox-main" Deployment report two counts."""
+
+    def new_replicas(kubeconfig, release, before, unchanged_is_done=False):
+        available = 4 if kubeconfig == "/etc/kubernetes/shellbox" else 0
+        return {"shellbox-main": (available, True, False)}
+
+    monkeypatch.setattr(scap.kubernetes, "_new_replicas_of_release", new_replicas)
+    monkeypatch.setattr(scap.kubernetes, "deployments_of_release", lambda *a: [])
+
+    reports = queue.Queue()
+    for kubeconfig in ["/etc/kubernetes/shellbox", "/etc/kubernetes/shellbox-media"]:
+        with scap.kubernetes.monitor_release(kubeconfig, "main", reports, 60):
+            pass
+
+    assert dict(reports.queue) == {
+        ("/etc/kubernetes/shellbox", "shellbox-main"): 4,
+        ("/etc/kubernetes/shellbox-media", "shellbox-main"): 0,
+    }
 
 
 def test_monitor_release_when_kubectl_fails(monkeypatch):
@@ -1900,7 +1925,10 @@ def test_monitor_release_of_a_deployment_that_changed_nothing(monkeypatch):
     # No wait: k8s says the rollout is complete, so the count ends at once,
     # and the last report counts the pods that are there.
     assert time.monotonic() - started < 5
-    assert list(reports.queue)[-1] == ("shellbox.codfw.main", 3)
+    assert list(reports.queue)[-1] == (
+        ("/etc/kubernetes/a", "shellbox.codfw.main"),
+        3,
+    )
 
 
 def test_monitor_release_without_the_wait(monkeypatch):
@@ -1926,7 +1954,7 @@ def test_monitor_release_without_the_wait(monkeypatch):
 
     # One last report, and no wait for the pod that k8s has not made available.
     assert time.monotonic() - started < 5
-    assert list(reports.queue) == [("main", 2)]
+    assert list(reports.queue) == [(("/etc/kubernetes/a", "main"), 2)]
     assert seen == [True]
 
 
