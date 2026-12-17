@@ -1,7 +1,12 @@
-# syntax=docker-registry.wikimedia.org/repos/releng/blubber/buildkit:v1.6.0
+# syntax=docker-registry.wikimedia.org/repos/releng/blubber/buildkit:v1.11.0
 #
 # A Blubber spec file for Docker containers where the Scap automated test suite
 # can be run.
+#
+# The Debian variants build on bookworm. To build on another distribution,
+# replace the bookworm image with a named build context. For example, trixie:
+#
+#   docker build --build-context docker-registry.wikimedia.org/bookworm=docker-image://docker-registry.wikimedia.org/trixie ...
 
 version: v4
 
@@ -14,25 +19,15 @@ builders:
       version: python3
 
 variants:
-  python-packages:
+  base:
+    base: docker-registry.wikimedia.org/bookworm
     apt:
       packages:
         - python3-venv
         - graphviz
 
-  base-bullseye:
-    base: docker-registry.wikimedia.org/bullseye
-    includes: [python-packages]
-
-  base-bookworm:
-    base: docker-registry.wikimedia.org/bookworm
-    includes: [python-packages]
-
-  base-trixie:
-    base: docker-registry.wikimedia.org/trixie
-    includes: [python-packages]
-
   verify-deps:
+    includes: [base]
     builders:
       - python:
           # Ensure requirements.txt is exhaustive
@@ -42,14 +37,8 @@ variants:
             - requirements.txt
     entrypoint: [echo, "deps check passed"]
 
-  verify-deps-bullseye:
-    includes: [base-bullseye, verify-deps]
-  verify-deps-bookworm:
-    includes: [base-bookworm, verify-deps]
-  verify-deps-trixie:
-    includes: [base-trixie, verify-deps]
-
   test:
+    includes: [base]
     apt:
       packages:
         - git
@@ -73,31 +62,14 @@ variants:
           requirements: [.]
     entrypoint: [echo, Tests passed during image build]
 
-  test-bullseye:
-    includes: [base-bullseye, test]
-  test-bookworm:
-    includes: [base-bookworm, test]
-  test-trixie:
-    includes: [base-trixie, test]
-
-  test-bullseye-report:
+  test-report:
     copies:
-      - from: test-bullseye
-        source: /srv/app/test-reports
-        destination: /
-  test-bookworm-report:
-    copies:
-      - from: test-bookworm
-        source: /srv/app/test-reports
-        destination: /
-  test-trixie-report:
-    copies:
-      - from: test-trixie
+      - from: test
         source: /srv/app/test-reports
         destination: /
 
   build-docs:
-    includes: [base-bullseye]
+    includes: [base]
     apt:
       packages:
         - git
@@ -134,8 +106,8 @@ variants:
       - custom:
           command: [npm, run, build]
 
-  binary-dist-bullseye-build:
-    includes: [base-bullseye]
+  binary-dist-build:
+    includes: [base]
     builders:
       - python:
           requirements: [binary-dist-requirements.txt]
@@ -147,50 +119,9 @@ variants:
               source: /srv/app/dist
               destination: web/dist
 
-  binary-dist-bookworm-build:
-    includes: [base-bookworm]
-    builders:
-      - python:
-          requirements: [binary-dist-requirements.txt]
-      - custom:
-          command: [./build_wheels.sh]
-          requirements:
-            - .
-            - from: build-spiderpig-ui
-              source: /srv/app/dist
-              destination: web/dist
-
-  binary-dist-trixie-build:
-    includes: [base-trixie]
-    builders:
-      - python:
-          requirements: [binary-dist-requirements.txt]
-      - custom:
-          command: [./build_wheels.sh]
-          requirements:
-            - .
-            - from: build-spiderpig-ui
-              source: /srv/app/dist
-              destination: web/dist
-
-  binary-dist-bullseye:
-    base: docker-registry.wikimedia.org/bullseye
-    copies:
-      - from: binary-dist-bullseye-build
-        source: /srv/app/wheels
-        destination: /wheels
-
-  binary-dist-bookworm:
+  binary-dist:
     base: docker-registry.wikimedia.org/bookworm
     copies:
-      - from: binary-dist-bookworm-build
+      - from: binary-dist-build
         source: /srv/app/wheels
         destination: /wheels
-        
-  binary-dist-trixie:
-    base: docker-registry.wikimedia.org/trixie
-    copies:
-      - from: binary-dist-trixie-build
-        source: /srv/app/wheels
-        destination: /wheels
-        

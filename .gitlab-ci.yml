@@ -10,14 +10,23 @@ stages:
   - build-docs
   - publish-docs
 
-verify-deps:
-  stage: test
-  extends: .kokkuri:build-and-run-image
+# Builds a variant once for each supported distribution. See the top of
+# .pipeline/blubber.yaml.
+.each-distro:
   parallel:
     matrix:
-      - DISTRO: &supported_distros [bullseye, bookworm, trixie]
+      - DISTRO: [bullseye, bookworm, trixie]
   variables:
-    BUILD_VARIANT: verify-deps-$DISTRO
+    BUILDCTL_BUILD_FLAGS: --opt context:docker-registry.wikimedia.org/bookworm=docker-image://docker-registry.wikimedia.org/$DISTRO
+    # kokkuri names the cache image after the variant. Each distribution needs
+    # its own cache repo.
+    BUILD_CACHE_REPO: ${CI_PROJECT_PATH}/cache/$DISTRO
+
+verify-deps:
+  stage: test
+  extends: [.kokkuri:build-and-run-image, .each-distro]
+  variables:
+    BUILD_VARIANT: verify-deps
 
 test-web:
   stage: test
@@ -27,15 +36,14 @@ test-web:
 
 test:
   stage: test
-  extends: .kokkuri:build-image
-  parallel:
-    matrix:
-      - DISTRO: *supported_distros
+  extends: [.kokkuri:build-image, .each-distro]
   variables:
-    BUILD_VARIANT: test-$DISTRO-report
-    # The final image holds only the reports. Also cache the layers of test-$DISTRO.
+    BUILD_VARIANT: test-report
+    # The final image holds only the reports. Also cache the layers of test.
     BUILD_CACHE_EXPORT_MODE: max
-    BUILDCTL_BUILD_FLAGS: --output type=local,dest=test-reports
+    BUILDCTL_BUILD_FLAGS: >-
+      --opt context:docker-registry.wikimedia.org/bookworm=docker-image://docker-registry.wikimedia.org/$DISTRO
+      --output type=local,dest=test-reports
   artifacts:
     when: always
     reports:
@@ -47,12 +55,9 @@ test:
 
 publish-dist:
   stage: publish-dist
-  extends: .kokkuri:build-and-publish-image
-  parallel:
-    matrix:
-      - DISTRO: *supported_distros
+  extends: [.kokkuri:build-and-publish-image, .each-distro]
   variables:
-    BUILD_VARIANT: binary-dist-$DISTRO
+    BUILD_VARIANT: binary-dist
     PUBLISH_IMAGE_NAME: ${CI_PROJECT_PATH}/$DISTRO
     PUBLISH_IMAGE_TAG: $CI_COMMIT_TAG
     PUBLISH_IMAGE_EXTRA_TAGS: 'latest'
