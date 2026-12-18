@@ -39,7 +39,7 @@
 			/>
 			<sp-job-card
 				v-if="job"
-				:key="job.id"
+				:key="`job-${ job.id }`"
 				v-bind="job"
 			/>
 			<sp-interaction

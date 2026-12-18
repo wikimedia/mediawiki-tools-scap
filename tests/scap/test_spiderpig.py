@@ -1,5 +1,6 @@
 # Test spiderpig apiserver auth-related functions
 
+import asyncio
 import json
 import logging
 import re
@@ -42,6 +43,7 @@ from scap.spiderpig.api import (
     get_jobs,
     get_log,
     get_metrics,
+    get_service_releases,
     interact,
     jobrunner_status,
     job_queue_name,
@@ -49,9 +51,12 @@ from scap.spiderpig.api import (
     set_error_note,
     start_deploy_service,
 )
-from scap.deploy_service import Catalog
+from scap import cli, kubernetes
+from scap.deploy_service import Catalog, load_cluster_groups, load_service_catalog
+from scap.spiderpig.events import Broadcaster
 import scap.logstash_poller as logstash_poller
 import scap.spiderpig.jobrunner as jobrunner
+import scap.spiderpig.reminder as reminder
 from scap.spiderpig.model import (
     Base,
     ErrorNote,
@@ -822,6 +827,109 @@ def test_service_deployment_command():
     ]
 
 
+def test_service_deployment_command_of_one_release():
+    assert ServiceDeployment(
+        service="shellbox", message="bump image", release="shellbox-media/main"
+    ).command == [
+        "scap",
+        "deploy-service",
+        "--release",
+        "shellbox-media/main",
+        "--",
+        "shellbox",
+        "bump image",
+    ]
+
+
+@pytest.mark.parametrize(
+    "release", ["main", "", "/main", "shellbox/", "a/b/c", "-x/main", "a b/main"]
+)
+def test_service_deployment_rejects_a_bad_release(release):
+    with pytest.raises(ValidationError, match="Invalid release"):
+        ServiceDeployment(service="shellbox", message="bump image", release=release)
+
+
+def _write_service_catalog(tmp_path) -> Catalog:
+    """A catalog whose shellbox service deploys every release in codfw."""
+    cluster_groups = tmp_path / "cluster-groups.yaml"
+    cluster_groups.write_text(
+        textwrap.dedent(
+            """
+            wikikube:
+              environments:
+                codfw:
+                  datacenter: codfw
+                  type: production
+              environment_stages: [default]
+              environment_default_stage: default
+            """
+        )
+    )
+    catalog = tmp_path / "service-catalog.yaml"
+    catalog.write_text(
+        textwrap.dedent(
+            """
+            services:
+              shellbox:
+                cluster_group: wikikube
+                namespaces:
+                  shellbox:
+                    environments: [codfw]
+                  shellbox-media:
+                    environments:
+                      - codfw:
+                          releases: [main]
+            """
+        )
+    )
+    return load_service_catalog(
+        str(catalog), load_cluster_groups(str(cluster_groups), "services")
+    )
+
+
+def test_get_service_releases(tmp_path):
+    """An environment with no list of releases offers what helmfile lists."""
+    conftool_state = tmp_path / "conftool.yaml"
+    conftool_state.write_text("mw:\n  primary_dc: eqiad\n")
+    config = {
+        "conftool_state_file": str(conftool_state),
+        "helmfile_deployments_dir": "/",
+        "k8s_helmfile_diff_context_lines": 5,
+    }
+
+    with (
+        unittest.mock.patch.object(
+            scap.spiderpig.api,
+            "get_service_catalog",
+            return_value=_write_service_catalog(tmp_path),
+        ),
+        unittest.mock.patch.object(
+            scap.spiderpig.api, "get_scap_config", return_value=config
+        ),
+        unittest.mock.patch.object(
+            kubernetes.K8sRunner,
+            "installed_releases",
+            lambda self, invocation: ["main", "canary"],
+        ),
+    ):
+        assert get_service_releases("shellbox") == {
+            "releases": ["shellbox-media/main", "shellbox/canary", "shellbox/main"]
+        }
+
+
+def test_get_service_releases_of_a_service_that_scap_does_not_deploy():
+    with unittest.mock.patch.object(
+        scap.spiderpig.api,
+        "get_service_catalog",
+        return_value=Catalog(services={}, errors={}),
+    ):
+        with pytest.raises(HTTPException) as excinfo:
+            get_service_releases("nosuchservice")
+
+    assert excinfo.value.status_code == 404
+    assert "not in the service catalog" in excinfo.value.detail["message"]
+
+
 @pytest.mark.parametrize("message", [None, "", "   "])
 def test_service_deployment_requires_a_message(message):
     with pytest.raises(ValidationError):
@@ -1115,6 +1223,105 @@ def test_the_details_of_a_prompt_go_to_the_interaction_and_the_job_log(
     } in payloads
 
 
+URL = "https://spiderpig.example"
+
+
+def test_the_gap_between_reminders_grows_to_an_hour(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at = 0
+    job_session.commit()
+
+    announced_at = []
+    for minute in range(0, 24 * 60):
+        if reminder._is_due(interaction, minute * 60):
+            announced_at.append(minute)
+            interaction.reminded_at = minute * 60
+
+    gaps = [later - earlier for earlier, later in zip([0] + announced_at, announced_at)]
+    assert gaps[:8] == [5, 10, 20, 40, 60, 60, 60, 60]
+
+
+def test_a_long_wait_is_stated_in_hours():
+    assert reminder._human_wait(35 * 60) == "35m"
+    assert reminder._human_wait(75 * 60) == "1h 15m"
+    assert reminder._human_wait(1515 * 60) == "25h 15m"
+
+
+def test_an_interaction_without_a_timestamp_gets_no_reminder(job_session):
+    """A row that predates created_at has nothing to measure the wait from."""
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at = None
+    job_session.commit()
+
+    assert not reminder._is_due(interaction, time.time())
+
+
+def test_reminder_names_the_deployer_the_job_and_the_wait(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(
+        job_session, job_id, "choices", "Continue?\n\nWhat do you want to do?"
+    )
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 15 * 60
+    job_session.commit()
+
+    assert reminder._reminder(interaction, Job.get(job_session, job_id), URL) == (
+        f"bruce: {URL}/jobs/{job_id} (scap backport 123) "
+        "has waited 15m for a response: Continue?"
+    )
+
+
+def test_a_reminder_link_drops_a_trailing_slash_from_the_url(job_session):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(job_session, job_id, "choices", "Continue?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 15 * 60
+    job_session.commit()
+
+    reminder_text = reminder._reminder(
+        interaction, Job.get(job_session, job_id), f"{URL}/"
+    )
+
+    assert reminder_text.startswith(f"bruce: {URL}/jobs/{job_id} ")
+
+
+def test_send_due_reminders_sends_once_per_interval(job_session, caplog):
+    job_id = add_job(job_session, JobType.BACKPORT, command=["scap", "backport", "123"])
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 601
+    job_session.commit()
+
+    notifier = logging.getLogger("scap.notify")
+    with caplog.at_level(logging.INFO, logger="scap.notify"):
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 1
+        # The next pass is inside the interval, so it stays quiet.
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 0
+
+    assert caplog.messages == [
+        f"bruce: {URL}/jobs/{job_id} (scap backport 123) "
+        "has waited 10m for a response: Which branch?"
+    ]
+
+
+def test_an_interaction_with_a_response_gets_no_reminder(job_session, caplog):
+    job_id = add_job(job_session, JobType.BACKPORT)
+    Interaction.register(job_session, job_id, "input_line", "Which branch?")
+    interaction = Interaction.lookup_pending(job_session, job_id)
+    interaction.created_at -= 601
+    interaction.respond(job_session, "selina", "master")
+
+    notifier = logging.getLogger("scap.notify")
+    with caplog.at_level(logging.INFO, logger="scap.notify"):
+        assert reminder.send_due_reminders(job_session, notifier, URL) == 0
+
+    assert caplog.messages == []
+
+
 REVERT_CHOICES = {"Yes": "y", "No": "n", "Exit without reverting": "x"}
 
 
@@ -1144,6 +1351,8 @@ async def test_get_job_reports_the_pending_interaction(job_session):
         "has_details": False,
         "responded_by": None,
         "response": None,
+        "created_at": unittest.mock.ANY,
+        "reminded_at": None,
     }
 
 
@@ -1334,6 +1543,35 @@ def test_db_sessions_of_the_apiserver_share_one_engine(api_db_file):
         assert first.get_bind() is second.get_bind()
 
 
+@pytest.mark.parametrize(
+    "seconds_into_window,next_window,expires_in",
+    [(10, False, 20), (28, True, 32)],
+)
+def test_otp_moves_to_the_next_password_near_the_end_of_a_window(
+    seconds_into_window, next_window, expires_in, api_db_file, job_session, capsys
+):
+    seed = pyotp.random_base32()
+    User.add(job_session, "bruce", seed)
+    window_start = 1_800_000_000
+    app = cli.Application.factory(["spiderpig-otp"])
+
+    with (
+        unittest.mock.patch.object(app, "spiderpig_dbfile", return_value=api_db_file),
+        unittest.mock.patch.object(scap.spiderpig.api, "datetime") as datetime,
+        unittest.mock.patch.object(scap.utils, "get_username", return_value="bruce"),
+    ):
+        datetime.now.return_value.timestamp.return_value = (
+            window_start + seconds_into_window
+        )
+        app.main()
+
+    otp = pyotp.TOTP(seed, interval=30).at(window_start + 30 * next_window)
+    assert capsys.readouterr().out.splitlines() == [
+        "Login: bruce",
+        f"Password: {otp}  (Expires in {expires_in} seconds)",
+    ]
+
+
 def _dependencies(dependant):
     for dependency in dependant.dependencies:
         yield dependency
@@ -1500,7 +1738,9 @@ def test_db_sessions_close_before_the_response_is_sent():
 
 
 @pytest.fixture
-def job_log_dir(tmpdir, api_db_file):
+def job_log_dir(tmpdir, api_db_file, mock_app):
+    # A broadcaster with no snapshot, so get_log() queries the database.
+    mock_app.state.broadcaster = Broadcaster(dict)
     logdir = tmpdir.mkdir("jobs")
     with unittest.mock.patch.dict(os.environ, {"SPIDERPIG_JOB_LOG_DIR": str(logdir)}):
         yield logdir
@@ -1539,6 +1779,30 @@ async def test_get_log_sends_the_lines_and_responses_of_the_job(
         {"type": "response", "user": "bruce", "response": "y", "recno": 5},
         {"type": "EOF", "recno": 7},
     ]
+
+
+@pytest.mark.anyio
+async def test_get_log_ends_only_when_the_event_snapshot_drops_the_job(
+    job_session, job_log_dir, mock_app
+):
+    job_id = finished_job_with_log(
+        job_session, job_log_dir, [{"type": "line", "line": "done"}]
+    )
+    broadcaster = mock_app.state.broadcaster
+    broadcaster._snapshot = {"unfinished_job_digests": {str(job_id): "a"}}
+    broadcaster._snapshot_time = time.monotonic()
+
+    records = (await get_log(job_id, False, 0)).body_iterator
+    assert json.loads(await records.__anext__())["type"] == "connected"
+    assert json.loads(await records.__anext__())["line"] == "done"
+
+    # The database says that the job is finished, but the snapshot lists it.
+    eof = asyncio.ensure_future(records.__anext__())
+    await asyncio.sleep(1.5)
+    assert not eof.done()
+
+    broadcaster._snapshot = {"unfinished_job_digests": {}}
+    assert json.loads(await asyncio.wait_for(eof, 5)) == {"type": "EOF", "recno": 1}
 
 
 @pytest.mark.anyio

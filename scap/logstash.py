@@ -12,7 +12,7 @@ import re
 import urllib3
 import logging
 
-from scap import log
+from scap import log, utils
 
 
 class CheckServiceError(Exception):
@@ -87,7 +87,10 @@ class Logstash:
         """
         self.logstash_url = logstash_url
         self.logger = logger
-        self.headers = {"Content-Type": "application/json"}
+        self.headers = {
+            "Content-Type": "application/json",
+            "User-Agent": utils.USER_AGENT,
+        }
         if credentials_file:
             self.headers.update(_basic_auth_headers(credentials_file))
 

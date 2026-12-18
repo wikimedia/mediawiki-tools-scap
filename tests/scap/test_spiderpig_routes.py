@@ -9,10 +9,6 @@ import scap.spiderpig.api as api
 
 ROUTER_JS = Path(__file__).parents[2] / "web" / "src" / "router.js"
 
-# Page routes that the apiserver serves although router.js declares no route
-# for them.
-SERVER_ONLY_PATHS = {"/logout"}
-
 PARAMETER_RE = re.compile(r":[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 needs_web_sources = pytest.mark.skipif(
@@ -57,7 +53,7 @@ def test_index_page_serves_every_vue_route():
 
 @needs_web_sources
 def test_index_page_serves_no_route_that_the_vue_app_lacks():
-    extra = served_paths() - vue_paths() - {normalize(p) for p in SERVER_ONLY_PATHS}
+    extra = served_paths() - vue_paths()
     assert not extra, (
         "index_page() in scap/spiderpig/api.py serves these routes, which"
         f" web/src/router.js does not declare: {sorted(extra)}"

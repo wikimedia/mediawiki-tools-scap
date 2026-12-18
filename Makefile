@@ -4,6 +4,8 @@ DEFAULT_VARIANT := bullseye
 
 VERIFY_DEPS_IMAGE = localhost/scap-$(*F)-verify-deps
 TEST_IMAGE = localhost/scap-$(*F)-test
+# Replaces the bookworm base image of .pipeline/blubber.yaml
+DISTRO_CONTEXT = --build-context docker-registry.wikimedia.org/bookworm=docker-image://docker-registry.wikimedia.org/$(*F)
 
 .PHONY: default
 default:
@@ -23,11 +25,13 @@ test-image-%:
 	@# Note: This copies all of the current directory into the container image
 	DOCKER_BUILDKIT=1 docker build \
 		-f .pipeline/blubber.yaml \
-		--target verify-deps-$(*F) \
+		--target verify-deps \
+		$(DISTRO_CONTEXT) \
 		-t $(VERIFY_DEPS_IMAGE) .
 	DOCKER_BUILDKIT=1 docker build \
 		-f .pipeline/blubber.yaml \
-		--target test-$(*F) \
+		--target test \
+		$(DISTRO_CONTEXT) \
 		-t $(TEST_IMAGE) \
 		--load \
 		.
@@ -38,7 +42,8 @@ test-%: test-image-%
 binary-dist-image-%:
 	DOCKER_BUILDKIT=1 docker build \
 		-f .pipeline/blubber.yaml \
-		--target binary-dist-$* \
+		--target binary-dist \
+		$(DISTRO_CONTEXT) \
 		-t localhost/scap-dist-$* .
 
 ########################

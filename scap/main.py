@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import datetime
 import locale
 import os
+import re
 import select
 import socket
 import subprocess
@@ -34,9 +35,12 @@ import time
 from typing import Callable, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
+import requests
+
 import scap.arg as arg
 import scap.checks as checks
 import scap.cli as cli
+import scap.etcd_health as etcd_health
 import scap.lint as lint
 import scap.lock as lock
 import scap.log as log
@@ -49,7 +53,14 @@ import scap.tasks as tasks
 import scap.utils as utils
 import scap.version as scapversion
 from scap import ansi, history
-from scap.kubernetes import K8sOps, TEST_SERVERS, CANARIES, PRODUCTION, STAGES
+from scap.kubernetes import (
+    K8sOps,
+    TEST_SERVERS,
+    CANARIES,
+    PRODUCTION,
+    STAGES,
+    LOGSTASH_CHECK_DEFAULT_WINDOW,
+)
 
 ROLLED_BACK_STATUS = 3
 
@@ -226,6 +237,8 @@ class AbstractSync(cli.Application):
                     self._after_cluster_sync,  # Bare metal php-fpm restarts happen in here
                 ),
             ]
+
+            self._check_etcd_health()
 
             # Record the revisions that a rollback returns to before any stage
             # deploys, so that a failure to record them changes nothing.
@@ -501,6 +514,38 @@ class AbstractSync(cli.Application):
         # Compute git version information
         with self.Timer("cache_git_info"):
             self.cache_git_info()
+
+    def _check_etcd_health(self):
+        thanos_url = self.config["thanos_query_url"]
+        if not thanos_url:
+            return
+
+        logger = self.get_logger()
+        if self.arguments.force:
+            logger.warning("etcd health check skipped by --force")
+            self.metrics.etcd_health_checks.inc(outcome="skipped")
+            return
+
+        sites = re.split(r"[,\s]+", self.config["k8s_clusters"].strip())
+
+        def check() -> bool:
+            logger.info("Checking etcd health")
+            try:
+                problems = etcd_health.find_problems(thanos_url, sites)
+            except (requests.RequestException, ValueError, KeyError) as e:
+                logger.error(
+                    f"Could not query Thanos at {thanos_url}: {etcd_health.describe_error(e)}"
+                )
+                self.metrics.etcd_health_checks.inc(outcome="query-failed")
+                return False
+            for problem in problems:
+                logger.error(problem)
+            self.metrics.etcd_health_checks.inc(
+                outcome="unhealthy" if problems else "healthy"
+            )
+            return not problems
+
+        self.retry_ignore_or_exit("the etcd health check", check)
 
     def _check_fatals(self):
         logger = self.get_logger()
@@ -870,10 +915,16 @@ class AbstractSync(cli.Application):
         self.output_line(f"Result: {result}")
         self.output_line("See the job log for detailed error information.")
 
-    def _logstash_checker(self, dep_configs, baremetal_hosts, label=None):
+    def _logstash_checker(
+        self,
+        dep_configs,
+        baremetal_hosts,
+        label=None,
+        window=LOGSTASH_CHECK_DEFAULT_WINDOW,
+    ):
         return logstash_checker.LogstashChecker(
             self.config["logstash_url"],
-            self.config["canary_wait_time"],
+            window,
             dep_configs,
             baremetal_hosts or [],
             self.get_logger(),
@@ -881,12 +932,16 @@ class AbstractSync(cli.Application):
             label=label,
         )
 
-    def _run_logstash_checks(self, stage_label: str, checks: list) -> bool:
+    def _run_logstash_checks(
+        self, stage_label: str, checks: list, stage_wait_time: int
+    ) -> bool:
         """
         Run one or more logstash error rate checks for a deployment stage.
 
         :param stage_label: Human-readable label for status messages ("canary", "production")
         :param checks: A list of (LogstashChecker, threshold) tuples. All must pass.
+        :param stage_wait_time: Seconds to wait before the checks. Each check counts
+            every interval of that time that is as long as its window.
 
         Returns:
             True if all checks pass (possibly after retries), otherwise False
@@ -899,19 +954,23 @@ class AbstractSync(cli.Application):
             )
             return True
 
-        canary_wait_time = self.config["canary_wait_time"]
+        # A check counts errors over its whole window, so a shorter wait would
+        # count errors from before the deployment.
+        wait_time = max(
+            [stage_wait_time] + [checker.window_size for checker, _threshold in checks]
+        )
 
         need_sleep = True
         last_check_time = time.time()
 
         def test_func() -> bool:
             nonlocal need_sleep, last_check_time
-            # Ensure that at least `canary_wait_time` seconds have elapsed
+            # Ensure that at least `wait_time` seconds have elapsed
             # since the last check, unless there was previously a logstash_checker.CheckServiceError,
             # in which case we skip the wait.
             if need_sleep:
                 time_since_last_check = time.time() - last_check_time
-                wait_remaining = round(canary_wait_time - time_since_last_check)
+                wait_remaining = round(wait_time - time_since_last_check)
                 if wait_remaining > 0:
                     self.report_status(
                         f"Waiting {wait_remaining} seconds for {stage_label} traffic...",
@@ -924,7 +983,7 @@ class AbstractSync(cli.Application):
                 # Run every check so that all failures are surfaced, not just the first.
                 passed = True
                 for checker, threshold in checks:
-                    if not checker.check(threshold):
+                    if not checker.check(threshold, span=wait_time):
                         passed = False
                 return passed
             except logstash_checker.CheckServiceError as e:
@@ -942,6 +1001,7 @@ class AbstractSync(cli.Application):
         stage: str,
         stage_label: str,
         fallback_threshold: int,
+        wait_time: int,
         baremetal_hosts: Optional[List[str]] = None,
     ) -> bool:
         """
@@ -967,7 +1027,7 @@ class AbstractSync(cli.Application):
                 self.k8s_ops.get_stage_dep_configs(stage), baremetal_hosts
             )
             return self._run_logstash_checks(
-                stage_label, [(checker, fallback_threshold)]
+                stage_label, [(checker, fallback_threshold)], wait_time
             )
 
         deployments_config = self.k8s_ops.k8s_deployments_config
@@ -1004,11 +1064,14 @@ class AbstractSync(cli.Application):
                 check.scope, check.stage
             )
             checker = self._logstash_checker(
-                dep_configs, [], label=f"{check.scope} {check.stage}"
+                dep_configs,
+                [],
+                label=f"{check.scope} {check.stage}",
+                window=check.window,
             )
             checks.append((checker, check.threshold))
 
-        return self._run_logstash_checks(stage_label, checks)
+        return self._run_logstash_checks(stage_label, checks, wait_time)
 
     def _run_checkslist(
         self, checkslist: list, timer_name: str, status_msg: str, retry_label: str
@@ -1066,6 +1129,7 @@ class AbstractSync(cli.Application):
             CANARIES,
             "canary",
             self.config["canary_threshold"],
+            self.config["canary_wait_time"],
             baremetal_hosts,
         )
 
@@ -1075,6 +1139,7 @@ class AbstractSync(cli.Application):
             PRODUCTION,
             "production",
             self.config["production_error_threshold"],
+            self.config["production_wait_time"],
             baremetal_hosts,
         )
 
@@ -1370,7 +1435,7 @@ class ScapWorld(AbstractSync):
         dest="canary_wait_time",
         type=int,
         help="Define how long new code will run on the "
-        "canary servers (default is 20s)",
+        "canary servers (default is 60s)",
         metavar="<time in secs>",
     )
     @cli.argument(

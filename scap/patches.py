@@ -3,14 +3,17 @@
 """Scap command for applying security patches for the train."""
 import argparse
 import filecmp
+import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
+from collections import defaultdict
 from datetime import timedelta, datetime
 from typing import Iterator, Optional
 
-from scap import cli, utils, git
+from scap import cli, utils, git, lint, lock, main
 from scap.phorge_conduit import PhorgeConduit
 from scap.runcmd import gitcmd, FailedCommand
 from scap.utils import BRANCH_RE
@@ -30,6 +33,8 @@ KNOWN_RESULTS = {
     GIT_NOT_CLEAN: "GIT NOT CLEAN",
     ERROR: "ERROR",
 }
+
+NUMBERED_PATCH_NAME_RE = r"(\d+)-(T\d+\.patch)"
 
 
 @cli.command(
@@ -433,7 +438,7 @@ class PatchOperationBase(cli.Application):
         """Parse a patch path and extract version, module, and patch name."""
         patch_info_re = (
             rf"{self.config['patch_path']}/(?P<version>[^/]+)/(?P<module>.+)"
-            r"/(?P<patch_name>\d+-T\d+\.patch)$"
+            rf"/(?P<patch_name>{NUMBERED_PATCH_NAME_RE})$"
         )
         match = re.match(patch_info_re, patch_path)
         if not match:
@@ -829,6 +834,392 @@ class RemovePatch(PatchOperationBase):
         return base_message
 
 
+def get_tickets_from_content(content: str) -> list[str]:
+    """Extract ticket numbers from the "Bug:" lines of the patch commit message."""
+    # Only look in the part before the first diff
+    commit_msg = re.split(r"^diff --git", content, flags=re.M)[0]
+    # Only accept "Bug:" trailers. A task number in the body of the message can
+    # be a reference to different work.
+    return re.findall(r"^Bug: (T\d+)[ \t]*$", commit_msg, flags=re.M)
+
+
+def fix_subject_line(patch_path: str) -> None:
+    """Ensure patch subject line has SECURITY: prefix using regex substitution."""
+    with open(patch_path) as f:
+        content = f.read()
+
+    # Matches 'Subject: [PATCH] ...' and captures the actual subject
+    pattern = r"(Subject: \[PATCH\] )(.*)"
+    match = re.search(pattern, content)
+    if not match:
+        return
+
+    _, subject = match.groups()
+    new_subject = subject
+
+    if subject.startswith("[SECURITY] "):
+        new_subject = "SECURITY: " + subject[len("[SECURITY] ") :]
+    elif "SECURITY" not in subject:
+        new_subject = "SECURITY: " + subject
+
+    if new_subject != subject:
+        # Use a function as the replacement. A replacement string gets escape
+        # processing, and a backslash in the subject causes an error.
+        with open(patch_path, "w") as f:
+            f.write(
+                re.sub(pattern, lambda m: m.group(1) + new_subject, content, count=1)
+            )
+
+
+def get_next_patch_number(patches_dir: str) -> str:
+    """Get the next available zero-padded patch number."""
+    # Find all files starting with two digits followed by a dash
+    patch_files = [
+        os.path.basename(f)
+        for f in glob.glob(os.path.join(patches_dir, "[0-9][0-9]-*.patch"))
+    ]
+    if not patch_files:
+        return "01"
+
+    last_num = max(int(f.split("-")[0]) for f in patch_files)
+    return str(last_num + 1).zfill(2)
+
+
+# The patch directories that apply-patches reads (see SecurityPatches._populate)
+SECURITY_PATCH_REPO_RE = re.compile(r"^(core|vendor|(extensions|skins)/[^/]+)$")
+
+
+@cli.command(
+    "deploy-security-patch",
+    help="Add a security patch to the patches repository, apply it and deploy it",
+    primary_deploy_server_only=True,
+    require_tty_multiplexer=True,
+)
+class DeploySecurityPatch(PatchOperationBase):
+    """
+    Add a security patch to the patches repository, apply it and deploy it
+
+    For each selected version, this command copies the patch file into the
+    patches directory and applies the patch to the staged MediaWiki code. If
+    the patch applies and passes the PHP lint, the command commits it to the
+    patches repository. If not, the command removes the copy, puts the staged
+    code back to its initial state and stops. A failure for one version also
+    undoes the versions before it. When all versions are done, the command
+    asks for approval and deploys the code with sync-world. If sync-world
+    rolls back the deployment, the command removes the patch from the staged
+    code and from the patches repository.
+
+    Use --repo to select the repository and --version to select one version.
+    If you do not give --repo, the command asks for the repository. If you do
+    not give --version, the command uses all of the active versions.
+
+    The patches directory is /srv/patches. To use a different directory,
+    add -Dpatch_path:/somewhere to the command line.
+
+    Example usage:
+    scap deploy-security-patch --repo core /home/jdoe/T123456.patch
+
+    scap deploy-security-patch --repo extensions/WikiLambda \\
+        --version 1.42.0-wmf.20 /home/jdoe/T123456.patch
+    """
+
+    @cli.argument("patch", help="Path to the patch file to deploy")
+    @cli.argument(
+        "--repo",
+        help="Repository name (core, vendor, extensions/<name> or skins/<name>)",
+        default=None,
+    )
+    @cli.argument(
+        "--version",
+        help="Version to apply the patch to (e.g., 1.43.0-wmf.5). Defaults to all active versions.",
+        default=None,
+        type=lambda arg: utils.version_argument_parser(arg, allow_auto=False),
+    )
+    def main(self, *extra_args):
+        patch_path = os.path.abspath(self.arguments.patch)
+        if not os.path.exists(patch_path):
+            utils.abort(f"Patch file not found: {patch_path}")
+
+        with open(patch_path) as f:
+            tickets = get_tickets_from_content(f.read())
+        if not tickets:
+            utils.abort('No "Bug: T#####" line found in patch, exiting')
+
+        primary_ticket = tickets[0]
+        self.get_logger().info(f'Found ticket(s): {", ".join(tickets)}')
+
+        repo = self._get_repository()
+
+        versions = self._get_versions()
+        if not versions:
+            utils.abort("No versions selected")
+
+        # Make sure that each staged checkout exists before any change occurs
+        for version in versions:
+            staging_repo_dir = self._get_staging_repo_dir(version, repo)
+            if not os.path.isdir(staging_repo_dir):
+                utils.abort(f"Directory not found: {staging_repo_dir}")
+
+        fix_subject_line(patch_path)
+
+        self.get_logger().info(f'Will apply patch to versions: {", ".join(versions)}')
+
+        sync_message = f'Security patch deployed for {", ".join(tickets)}'
+
+        # The backport lock keeps backports out until the deployment is done.
+        # The staging lock keeps other changes out of /srv/patches while the
+        # patches change. Release the staging lock before sync-world, because
+        # sync-world gets the same lock.
+        with self.lock(lock.BACKPORT_LOCK_FILE, reason=sync_message):
+            with self.lock_mediawiki_staging(reason="Deploying security patches"):
+                self.setup_patch_environment()
+                patches_head_before = git.sha(self.config["patch_path"], "HEAD")
+                staged_heads = self._add_patch_to_versions(
+                    patch_path, primary_ticket, versions, repo, patches_head_before
+                )
+                patches_head_after = git.sha(self.config["patch_path"], "HEAD")
+
+            try:
+                self.prompt_for_approval_or_exit(
+                    "Patches are applied and linted. Continue with sync?",
+                    "Sync cancelled. Removing the patch from staging and the patches repository.",
+                )
+            except SystemExit:
+                with self.lock_mediawiki_staging(reason="Undoing security patch"):
+                    self._undo_deployment(
+                        staged_heads, patches_head_before, patches_head_after
+                    )
+                raise
+
+            try:
+                self.scap_check_call(
+                    ["sync-world", "--pause-after-testserver-sync", sync_message]
+                )
+            except subprocess.CalledProcessError as e:
+                if e.returncode == main.ROLLED_BACK_STATUS:
+                    with self.lock_mediawiki_staging(reason="Undoing security patch"):
+                        self._undo_deployment(
+                            staged_heads, patches_head_before, patches_head_after
+                        )
+                    utils.abort("The deployment was rolled back")
+                raise
+        return 0
+
+    def _get_repository(self) -> str:
+        """Determine which repository to apply patch to.
+
+        Returns:
+            Repository name (e.g., 'core', 'extensions/VisualEditor', 'skins/Vector')
+        """
+        if self.arguments.repo:
+            repo = self.arguments.repo
+        else:
+            repo = self._prompt_for_repository()
+
+        if not SECURITY_PATCH_REPO_RE.match(repo):
+            utils.abort(
+                f'Repository "{repo}" is not valid. Use core, vendor, '
+                "extensions/<name> or skins/<name>."
+            )
+        return repo
+
+    def _prompt_for_repository(self) -> str:
+        choice = self.prompt_choices(
+            "Repository type?",
+            {"core": "c", "extension": "e", "skin": "s"},
+            "c",
+        )
+
+        if choice == "c":
+            return "core"
+
+        if choice == "e":
+            name = self.input_line("Extension name: ").strip()
+            if not name:
+                utils.abort("No extension name supplied")
+            return f"extensions/{name}"
+
+        name = self.input_line("Skin name: ").strip()
+        if not name:
+            utils.abort("No skin name supplied")
+        return f"skins/{name}"
+
+    def _get_versions(self) -> list[str]:
+        """Determine which versions to apply patch to.
+
+        Returns:
+            List of version strings (e.g., ['1.43.0-wmf.5', '1.43.0-wmf.6'])
+        """
+        if self.arguments.version:
+            return [self.arguments.version]
+
+        return self.active_wikiversions("stage")
+
+    def _get_staging_repo_dir(self, version: str, repo: str) -> str:
+        """Get the staged checkout that the patches of `repo` apply to."""
+        version_dir = os.path.join(self.config["stage_dir"], f"php-{version}")
+        if repo == "core":
+            return version_dir
+        return os.path.join(version_dir, repo)
+
+    def _add_patch_to_versions(
+        self,
+        patch_path: str,
+        primary_ticket: str,
+        versions: list[str],
+        repo: str,
+        patches_head_before: str,
+    ) -> dict[str, str]:
+        """Add the patch to each version. If one version fails, undo all of them.
+
+        Returns:
+            The HEAD of each staged checkout before the apply, by directory
+        """
+        staged_heads = {}
+        try:
+            for version in versions:
+                staging_repo_dir = self._get_staging_repo_dir(version, repo)
+                head_before_apply = git.sha(staging_repo_dir, "HEAD")
+                self._add_patch_for_version(patch_path, primary_ticket, version, repo)
+                staged_heads[staging_repo_dir] = head_before_apply
+        except BaseException:
+            self._reset_staged_checkouts(staged_heads)
+            self._gitcmd("reset", "--hard", patches_head_before)
+            self.get_logger().error(
+                f"Reset {self.config['patch_path']} to {patches_head_before}."
+            )
+            raise
+        return staged_heads
+
+    def _undo_deployment(
+        self,
+        staged_heads: dict[str, str],
+        patches_head_before: str,
+        patches_head_after: str,
+    ) -> None:
+        """Remove the patch from staging and /srv/patches after a declined or rolled back sync."""
+        logger = self.get_logger()
+        self._reset_staged_checkouts(staged_heads)
+
+        patches_dir = self.config["patch_path"]
+        # Do not remove changes that another operation made after this one
+        if git.sha(patches_dir, "HEAD") == patches_head_after and git_is_clean(
+            patches_dir
+        ):
+            self._gitcmd("reset", "--hard", patches_head_before)
+            logger.warning(f"Reset {patches_dir} to {patches_head_before}.")
+        else:
+            logger.warning(
+                f"{patches_dir} changed after the patch was committed. "
+                "Remove the patch from it manually."
+            )
+
+    def _reset_staged_checkouts(self, staged_heads: dict[str, str]) -> None:
+        for staging_repo_dir, head_before_apply in staged_heads.items():
+            gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
+            self.get_logger().warning(
+                f"Reset {staging_repo_dir} to {head_before_apply}."
+            )
+
+    def _add_patch_for_version(
+        self, patch_path: str, primary_ticket: str, version: str, repo: str
+    ) -> None:
+        """Copy the patch for one version, apply it, lint it and commit it.
+
+        If a step before the commit fails, remove the copy of the patch and
+        put the staged code back to its initial state.
+        """
+        patches_dir = os.path.join(self.config["patch_path"], version, repo)
+        os.makedirs(patches_dir, exist_ok=True)
+
+        patch_number = get_next_patch_number(patches_dir)
+        new_patch_path = os.path.join(
+            patches_dir, f"{patch_number}-{primary_ticket}.patch"
+        )
+
+        # Use copyfile and not copy2. The copy must not keep the file mode of
+        # the source file, because all users must be able to read the copy.
+        shutil.copyfile(patch_path, new_patch_path)
+        self.get_logger().info(f"Copied patch to {new_patch_path}")
+
+        staging_repo_dir = self._get_staging_repo_dir(version, repo)
+        head_before_apply = git.sha(staging_repo_dir, "HEAD")
+
+        result = Patch(new_patch_path, ".").apply(
+            staging_repo_dir,
+            True,
+            lambda line: self.output_line(line, sensitive=True),
+        )
+        if result == ALREADY_APPLIED:
+            os.remove(new_patch_path)
+            utils.abort(
+                f"The patch is already applied in {staging_repo_dir}. "
+                f"Removed {new_patch_path}."
+            )
+        if result != APPLIED:
+            os.remove(new_patch_path)
+            utils.abort(
+                f"Failed to apply the patch to {staging_repo_dir} "
+                f"({KNOWN_RESULTS[result]}). Removed {new_patch_path}."
+            )
+
+        try:
+            self._lint_patched_files(new_patch_path, staging_repo_dir)
+        except BaseException:
+            self._undo_patch_for_version(
+                new_patch_path, staging_repo_dir, head_before_apply
+            )
+            raise
+
+        commit_msg = f"Add patch for {primary_ticket} on version {version}"
+        try:
+            self._gitcmd(
+                "add", os.path.relpath(new_patch_path, self.config["patch_path"])
+            )
+            self._gitcmd("commit", "-m", commit_msg)
+        except FailedCommand as e:
+            # Log the error first. If the undo also fails, its error replaces
+            # this error.
+            self.get_logger().error(f"Failed to commit patch: {e}")
+            self._undo_patch_for_version(
+                new_patch_path, staging_repo_dir, head_before_apply
+            )
+            utils.abort(f"Failed to commit patch: {e}")
+        self.get_logger().info(f"Committed patch to git: {commit_msg}")
+
+    def _undo_patch_for_version(
+        self, new_patch_path: str, staging_repo_dir: str, head_before_apply: str
+    ) -> None:
+        """Put the staged code back to its initial state and remove the copy."""
+        gitcmd("reset", "--hard", head_before_apply, cwd=staging_repo_dir)
+        # Remove the copy from the index, because "git add" can occur before
+        # the failure. This command has no effect on a file that is not added.
+        self._gitcmd(
+            "reset",
+            "-q",
+            "HEAD",
+            "--",
+            os.path.relpath(new_patch_path, self.config["patch_path"]),
+        )
+        os.remove(new_patch_path)
+        self.get_logger().error(
+            f"Reset {staging_repo_dir} to {head_before_apply} and removed {new_patch_path}."
+        )
+
+    def _lint_patched_files(self, patch_path: str, staging_repo_dir: str) -> None:
+        """Check the PHP syntax of the files that the patch changes.
+
+        Raises SystemExit if the lint fails.
+        """
+        php_files = [
+            filename
+            for filename in Patch(patch_path, ".")._affected_files(staging_repo_dir)
+            if filename.endswith((".php", ".inc")) and os.path.exists(filename)
+        ]
+        if php_files:
+            lint.check_valid_syntax(self, php_files, utils.cpus_for_jobs())
+
+
 def update_next_patches(patches_dir: str, logger, dry_run: bool = False) -> list[str]:
     """
     Synchronize "next" patches with the most recent version directory.
@@ -948,6 +1339,7 @@ def finalize_next_patches(next_patches_dir: str, logger, dry_run: bool = False):
         utils.abort(f"git is not clean: {next_patches_dir}")
 
     patches = SecurityPatches(next_patches_dir)
+    finalized_patch_paths = []
     for patch in patches:
         patch_path = patch.path()
         if patch_path.endswith(".dropped"):
@@ -956,19 +1348,63 @@ def finalize_next_patches(next_patches_dir: str, logger, dry_run: bool = False):
             else:
                 logger.info(f"Removing {patch_path}")
                 gitcmd("rm", patch_path, cwd=next_patches_dir)
-        if patch_path.endswith(".updated"):
+        elif patch_path.endswith(".updated"):
             new_path = patch_path[: -len(".updated")]
             if dry_run:
                 logger.info(f"Would rename {patch_path} to {new_path}")
             else:
                 logger.info(f"Renaming {patch_path} to {new_path}")
                 gitcmd("mv", patch_path, new_path, cwd=next_patches_dir)
+            finalized_patch_paths.append(new_path)
+        else:
+            finalized_patch_paths.append(patch_path)
+
+    renumber_patches(finalized_patch_paths, next_patches_dir, logger, dry_run)
 
     if not git_is_clean(next_patches_dir):
         git.set_env_vars_for_user()
         gitcmd("commit", "-m", "Finalized next patches", cwd=next_patches_dir)
 
     logger.info(f"Done finalizing {next_patches_dir}")
+
+
+def renumber_patches(
+    patch_paths: list[str], patches_dir: str, logger, dry_run: bool = False
+):
+    """
+    Renames patches with `git mv` so that the patches in each directory are
+    numbered sequentially starting at 01. A directory starting off with
+    03-T1.patch, 03-T2.patch and 05-T3.patch would end up with 01-T1.patch,
+    02-T2.patch and 03-T3.patch.
+    Files without a number are left alone.
+    """
+    patches_by_dir = defaultdict(list)
+    for patch_path in patch_paths:
+        m = re.fullmatch(NUMBERED_PATCH_NAME_RE, os.path.basename(patch_path))
+        if m:
+            patches_by_dir[os.path.dirname(patch_path)].append(
+                (int(m[1]), m[2], patch_path)
+            )
+
+    renames = []
+    for dirname, patches in patches_by_dir.items():
+        for new_number, (_, name, patch_path) in enumerate(sorted(patches), start=1):
+            new_path = os.path.join(dirname, f"{new_number:02d}-{name}")
+            if new_path != patch_path:
+                renames.append((patch_path, new_path))
+
+    if dry_run:
+        for patch_path, new_path in renames:
+            logger.info(f"Would renumber {patch_path} to {new_path}")
+        return
+
+    # A new name can belong to a patch that has not moved yet: with 01-T1,
+    # 01-T5 and 02-T5, 01-T5 becomes 02-T5 before 02-T5 becomes 03-T5.
+    for patch_path, new_path in renames:
+        logger.info(f"Renumbering {patch_path} to {new_path}")
+        gitcmd("mv", patch_path, f"{new_path}.renumbering", cwd=patches_dir)
+    for _, new_path in renames:
+        gitcmd("mv", f"{new_path}.renumbering", new_path, cwd=patches_dir)
 
 
 @cli.command("update-next-patches", primary_deploy_server_only=True)
@@ -988,7 +1424,8 @@ class UpdateNextPatches(cli.Application):
         os.umask(self.config["umask"])
         logger = self.get_logger()
         patches_dir = self.config["patch_path"]
-        update_next_patches(patches_dir, logger, self.arguments.dry_run)
+        with self.lock_mediawiki_staging(reason="Updating next patches"):
+            update_next_patches(patches_dir, logger, self.arguments.dry_run)
 
 
 @cli.command("finalize-next-patches", primary_deploy_server_only=True)
@@ -997,7 +1434,8 @@ class FinalizeNextPatches(cli.Application):
     Finalize "next" patches
 
     Finalize "next" patches by deleting .dropped patches and removing the
-    .updated suffix from patch files.
+    .updated suffix from patch files. Then the patches in each directory are
+    renumbered from 01 to close gaps left by dropped patches.
     """
 
     @cli.argument(
@@ -1014,7 +1452,8 @@ class FinalizeNextPatches(cli.Application):
         next_patches_dir = os.path.join(patches_dir, "next")
         if not os.path.exists(next_patches_dir):
             raise SystemExit(f"{next_patches_dir} does not exist")
-        finalize_next_patches(next_patches_dir, logger, self.arguments.dry_run)
+        with self.lock_mediawiki_staging(reason="Finalizing next patches"):
+            finalize_next_patches(next_patches_dir, logger, self.arguments.dry_run)
 
 
 class SecurityPatches:

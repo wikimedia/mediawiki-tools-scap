@@ -19,6 +19,7 @@ import scap.utils as utils
 
 
 GLOBAL_LOCK_FILE = "/var/lock/scap-global-lock"
+BACKPORT_LOCK_FILE = "/var/lock/scap.backport.lock"
 
 
 class LockFailedError(utils.NoBacktraceError):

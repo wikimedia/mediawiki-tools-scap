@@ -364,6 +364,14 @@ class Metrics:
             "The changes that scap backport synced, by the outcome of the sync.",
             ["outcome"],
         )
+        self.etcd_health_checks = Counter(
+            file,
+            "scap_etcd_health_checks_total",
+            "The etcd health checks of sync commands, by outcome: healthy, "
+            "unhealthy, query-failed (Thanos could not be queried) or skipped "
+            "(--force). A retry counts as another check.",
+            ["outcome"],
+        )
         self.train_promotion_duration = Histogram(
             file,
             "scap_train_promotion_duration_seconds",

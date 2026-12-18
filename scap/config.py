@@ -32,8 +32,11 @@ DEFAULT_CONFIG = {
     "beta_only_config_files": (str, ""),
     "block_deployments": (bool, False),
     "canary_dashboard_url": (str, "https://logstash.wikimedia.org"),
+    # Canary stage
+    "canary_wait_time": (int, 60),
     "canary_threshold": (int, 10),
-    "canary_wait_time": (int, 20),
+    # Production stage
+    "production_wait_time": (int, 20),
     "production_error_threshold": (int, 150),
     # These two keys contain check commands executed against the bare-metal and k8s deployments
     # of mediawiki following the testservers-stage update. Each may contain multiple independent
@@ -148,6 +151,9 @@ DEFAULT_CONFIG = {
     # How many replicas each MediaWiki release gets in train-dev, where the
     # replicas of production do not fit. Only train-dev reads this.
     "k8s_traindev_replicas": (int, 1),
+    # Thanos endpoint that sync commands query for etcd health before syncing,
+    # e.g. https://thanos-query.discovery.wmnet. Unset disables the check.
+    "thanos_query_url": (str, None),
     # End settings related to building and deploying mediawiki container image
     # Settings related to "deploy-service"
     # The deployment config of each service that may be deployed with deploy-service
@@ -163,7 +169,6 @@ DEFAULT_CONFIG = {
     ),
     # Settings related to scap installation
     "install_ssh_user": (str, "scap"),
-    "scap_source_dir": (str, "/srv/deployment/scap"),
     "scap_targets": (str, "scap_targets"),
     # Phabricator/Phorge settings
     "phorge_url": (str, "https://phabricator.wikimedia.org"),
@@ -176,6 +181,8 @@ DEFAULT_CONFIG = {
     "notify_patch_failures_deploy_server_patch_path": (str, "/srv/patches"),
     # SpiderPig settings
     "spiderpig_auth_server": (str, None),
+    # Where SpiderPig answers, for the links in the reminders that it announces.
+    "spiderpig_url": (str, "https://spiderpig.wikimedia.org"),
     # One group per line
     "spiderpig_admin_groups": (str, ""),
     # One group per line

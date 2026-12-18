@@ -22,17 +22,17 @@
 """
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
 from scap import checks as scap_checks
 from scap import cli, kubernetes, utils
 
-STAGING = "STAGING"
-PRODUCTION = "PRODUCTION"
+STAGING = "staging"
+PRODUCTION = "production"
 # The order in which environment types are deployed.
 ENVIRONMENT_TYPES = [STAGING, PRODUCTION]
 
@@ -160,6 +160,21 @@ class Catalog:
     errors: Dict[str, str]
 
 
+def _cluster_details(environment_type: str, stage: str, default_stage: str) -> str:
+    """Returns the type and stage of an environment, e.g. "production cluster, canary stage".
+
+    The default stage is left out, e.g. "production cluster".
+    """
+    if stage == default_stage:
+        return f"{environment_type} cluster"
+    return f"{environment_type} cluster, {stage} stage"
+
+
+def _release_name(release: str, namespace: str) -> str:
+    """Returns the name of a release for the user, e.g. "main release of shellbox"."""
+    return f"{release} release of {namespace}"
+
+
 @dataclass(frozen=True)
 class HelmfileCommand(kubernetes.HelmfileInvocation):
     """One step of the plan: a helmfile invocation, and where it belongs.
@@ -171,20 +186,24 @@ class HelmfileCommand(kubernetes.HelmfileInvocation):
     environment_type: str
     stage: str
     namespace: str
+    default_stage: str
 
     @property
     def label(self) -> str:
         """The text that identifies this step of the plan to the user."""
-        target = self.namespace
         if self.release:
-            target = f"{self.release} of {target}"
-        return f"{target} in {self.environment} ({self.environment_type}/{self.stage})"
+            return self.release_label(self.release)
+        return self._label_of_target(self.namespace)
 
     def release_label(self, release: str) -> str:
         """The text that identifies one release of this step to the user."""
-        if release == self.release:
-            return self.label
-        return f"{release} of {self.label}"
+        return self._label_of_target(_release_name(release, self.namespace))
+
+    def _label_of_target(self, target: str) -> str:
+        details = _cluster_details(
+            self.environment_type, self.stage, self.default_stage
+        )
+        return f"{target} in {self.environment} ({details})"
 
     def diff_job(self) -> kubernetes.CommandJob:
         """Returns the review job of this step of the plan."""
@@ -288,6 +307,8 @@ def _parse_environment(group_name: str, name: str, doc) -> Environment:
     _assert_no_unexpected_keys(doc, ["datacenter", "type", "aliases"], what)
 
     env_type = _assert_nonempty_string(doc.get("type"), f"the type of {what}")
+    # TODO: Remove the uppercase spellings once puppet uses lowercase types.
+    env_type = {"STAGING": STAGING, "PRODUCTION": PRODUCTION}.get(env_type, env_type)
     if env_type not in ENVIRONMENT_TYPES:
         raise InvalidDeployServiceConfig(
             f"the type of {what} must be one of {', '.join(ENVIRONMENT_TYPES)}, not '{env_type}'"
@@ -690,6 +711,7 @@ def plan(
                                 environment_type=environment_type,
                                 stage=stage,
                                 namespace=namespace.name,
+                                default_stage=cluster_group.environment_default_stage,
                             )
                         )
 
@@ -714,12 +736,77 @@ def _releases_to_deploy(
     return [release.name for release in service_env.releases if release.stage == stage]
 
 
+def release_choices(
+    plan: Plan, releases_of: Callable[[HelmfileCommand], List[str]]
+) -> List[str]:
+    """Returns the releases that select_release() accepts, sorted.
+
+    Each one has the form "namespace/release", for example "shellbox-media/main".
+    `releases_of` returns the releases that one step of the plan deploys.
+    """
+    return sorted(
+        {
+            f"{command.namespace}/{release}"
+            for group in plan.values()
+            for command in group
+            for release in releases_of(command)
+        }
+    )
+
+
+def select_release(
+    plan: Plan, choice: str, releases_of: Callable[[HelmfileCommand], List[str]]
+) -> Plan:
+    """Returns the steps of the plan that deploy one release.
+
+    `choice` has the form "namespace/release", for example "shellbox-media/main".
+    A step that deploys every release of its environment becomes a step of the
+    chosen release, if the environment installs it. A group with no step left
+    drops out.
+    """
+    namespace, _, release = choice.partition("/")
+    selected = {}
+    for deployment_group, group in plan.items():
+        commands = [
+            replace(command, release=release)
+            for command in group
+            if command.namespace == namespace and release in releases_of(command)
+        ]
+        if commands:
+            selected[deployment_group] = commands
+
+    return selected
+
+
 def _namespaces_of(group: List[HelmfileCommand]) -> List[str]:
     """The namespaces of one group, in the order of the plan.
 
     A namespace with more than one release at this stage appears one time.
     """
     return list(dict.fromkeys(command.namespace for command in group))
+
+
+def _releases_of(group: List[HelmfileCommand]) -> List[str]:
+    """Returns the names of the releases of one group, in the order of the plan.
+
+    ["main release of shellbox", "shellbox-media"] names release "main" of
+    namespace "shellbox", and every release of namespace "shellbox-media".
+    """
+    return list(
+        dict.fromkeys(
+            (
+                _release_name(command.release, command.namespace)
+                if command.release
+                else command.namespace
+            )
+            for command in group
+        )
+    )
+
+
+def _rolled_back_releases_of(rollbacks: List[Rollback]) -> List[str]:
+    """Returns the names of the releases of rollbacks, e.g. ["main release of shellbox"]."""
+    return [_release_name(r.release, r.command.namespace) for r in rollbacks]
 
 
 @cli.command(
@@ -736,6 +823,11 @@ class DeployService(cli.Application):
         "--dry-run",
         action="store_true",
         help="Display the helmfile commands of the deployment, but run none of them.",
+    )
+    @cli.argument(
+        "--release",
+        metavar="NAMESPACE/RELEASE",
+        help="Deploy only this release of the service, for example shellbox-media/main.",
     )
     @cli.argument("service", help="Name of the service to deploy")
     @cli.argument("message", nargs="*", help="Log message that says why")
@@ -766,6 +858,9 @@ class DeployService(cli.Application):
         self._assert_helmfile_dirs_exist(steps)
         self._assert_releases_exist(steps)
         self._assert_checks_run(steps)
+
+        if self.arguments.release:
+            steps = self._select_release(steps)
 
         if self.arguments.dry_run:
             self._show_plan(steps)
@@ -853,6 +948,18 @@ class DeployService(cli.Application):
                         f"(it installs: {', '.join(installed)})"
                     )
 
+    def _select_release(self, plan: Plan) -> Plan:
+        """Returns the steps of the plan that deploy the release of --release."""
+        choice = self.arguments.release
+        selected = select_release(plan, choice, self.k8s.releases)
+        if not selected:
+            raise InvalidDeployServiceConfig(
+                f"{self.arguments.service} has no release '{choice}' (known: "
+                f"{', '.join(release_choices(plan, self.k8s.releases))})"
+            )
+
+        return selected
+
     def _show_plan(self, plan: Plan):
         """Displays the plan, one group of commands at a time.
 
@@ -905,7 +1012,7 @@ class DeployService(cli.Application):
         for deployment_group, group in plan.items():
             self.announce(
                 f"{self._what()}: {self._label_of(deployment_group)} Deploying "
-                f"{', '.join(_namespaces_of(group))}"
+                f"{', '.join(_releases_of(group))}"
             )
             # The revisions come from before the deployment, so that a rollback
             # names the revision to return to. A release in a pending state
@@ -996,6 +1103,11 @@ class DeployService(cli.Application):
 
     def _what(self) -> str:
         """The text that names this deployment in announcements."""
+        if self.arguments.release:
+            return (
+                f"scap deploy-service --release {self.arguments.release} "
+                f"{self.arguments.service}"
+            )
         return f"scap deploy-service {self.arguments.service}"
 
     def _label_of(self, deployment_group: DeploymentGroup) -> str:
@@ -1004,10 +1116,14 @@ class DeployService(cli.Application):
         The environment is the one of the cluster group, and not the alias that
         a namespace of the service uses for it.
         """
-        environment = self.service_config.cluster_group.environments[
-            deployment_group.environment
-        ]
-        return f"[{environment.type}/{deployment_group.stage}] {environment.name}"
+        cluster_group = self.service_config.cluster_group
+        environment = cluster_group.environments[deployment_group.environment]
+        details = _cluster_details(
+            environment.type,
+            deployment_group.stage,
+            cluster_group.environment_default_stage,
+        )
+        return f"{environment.name} ({details})"
 
     def _checks_of(self, deployment_group: DeploymentGroup) -> GroupChecks:
         """The checks that run after one group deploys."""
@@ -1159,12 +1275,12 @@ class DeployService(cli.Application):
 
         lines = []
         for deployment_group, group in groups:
-            namespaces = _namespaces_of([rollback.command for rollback in group])
+            releases = _rolled_back_releases_of(group)
             lines.append(
-                f"    {self._label_of(deployment_group)}: {', '.join(namespaces)}"
+                f"    {self._label_of(deployment_group)}: {', '.join(releases)}"
             )
             lines += [
-                f"        uninstalls {rollback.release} of {rollback.command.namespace}"
+                f"        uninstalls {_release_name(rollback.release, rollback.command.namespace)}"
                 for rollback in group
                 if rollback.recorded.revision is None
             ]
@@ -1189,10 +1305,10 @@ class DeployService(cli.Application):
         self, deployment_group: DeploymentGroup, rollbacks: List[Rollback]
     ):
         """Rolls back one group, and offers a retry of the releases that failed."""
-        namespaces = ", ".join(_namespaces_of([r.command for r in rollbacks]))
+        releases = ", ".join(_rolled_back_releases_of(rollbacks))
         self.announce(
             f"{self._what()}: {self._label_of(deployment_group)} "
-            f"Rolling back {namespaces}"
+            f"Rolling back {releases}"
         )
         pending = list(rollbacks)
 
@@ -1203,7 +1319,7 @@ class DeployService(cli.Application):
             return not pending
 
         self.retry_ignore_or_exit(
-            f"the rollback of {namespaces} in {deployment_group.environment}",
+            f"the rollback of {releases} in {deployment_group.environment}",
             roll_back_pending,
         )
 

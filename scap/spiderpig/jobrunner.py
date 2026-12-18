@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple
 import scap.cli as cli
 from scap.interaction import TerminalIO
 import scap.logstash_poller as logstash_poller
+import scap.spiderpig.reminder as reminder
 
 import scap.spiderpig
 from scap.spiderpig.model import (
@@ -83,6 +84,19 @@ class JobRunner(cli.Application):
             db_filename = self.spiderpig_dbfile()
             engine = scap.spiderpig.engine(db_filename)
             setup_db(engine, db_filename)
+
+            if not self.config["spiderpig_url"]:
+                raise SystemExit("'spiderpig_url' is not set in scap configuration")
+
+            threading.Thread(
+                target=reminder.mainloop,
+                daemon=True,
+                args=(
+                    self.config,
+                    logger,
+                    db_filename,
+                ),
+            ).start()
 
             with Session(engine) as session:
                 self._clear_orphaned_jobs(session)

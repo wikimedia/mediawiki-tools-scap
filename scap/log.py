@@ -124,6 +124,9 @@ class IRCSocketHandler(logging.Handler):
     Sends log events to a tcpircbot server for relay to an IRC channel.
     """
 
+    # Stashbot copies a message that starts with "!log" into the Server Admin Log.
+    prefix = "!log "
+
     def __init__(self, host, port, timeout=1.0):
         """
         :param host: tcpircbot host
@@ -141,7 +144,8 @@ class IRCSocketHandler(logging.Handler):
     def emit(self, record):
         # IRC messages cannot contain line breaks.
         text = re.sub(r"\s*[\r\n]+\s*", " ", record.getMessage())
-        message = "!log %s@%s %s" % (
+        message = "%s%s@%s %s" % (
+            self.prefix,
             utils.get_real_username(),
             socket.gethostname(),
             text,
@@ -154,6 +158,12 @@ class IRCSocketHandler(logging.Handler):
             sock.close()
         except (socket.timeout, socket.error, socket.gaierror):
             self.handleError(record)
+
+
+class IRCNotifySocketHandler(IRCSocketHandler):
+    """Log handler for the same IRC channel, without a Server Admin Log entry."""
+
+    prefix = ""
 
 
 class JSONFormatter(logging.Formatter):
@@ -925,6 +935,8 @@ def setup_loggers(cfg, console_level=logging.INFO, handlers=None):
     * Optionally add a :class:`Udp2LogHandler` to send logs to a udp2log server
     * Optional add a :class:`IRCSocketHandler` for the `scap.announce` log
       channel to send messages to a tcpircbot server
+    * Optionally add a :class:`IRCNotifySocketHandler` for the `scap.notify` log
+      channel, which reaches the same IRC channel without a Server Admin Log entry
 
     :param cfg: Dict of global configuration values
     :param console_level: Logging level for the local console appender
@@ -985,6 +997,12 @@ def setup_loggers(cfg, console_level=logging.INFO, handlers=None):
         irc_logger = logging.getLogger("scap.announce")
         irc_logger.addHandler(
             IRCSocketHandler(cfg["tcpircbot_host"], int(cfg["tcpircbot_port"]))
+        )
+
+        # Send 'scap.notify' messages to the same channel, but not to the SAL
+        notify_logger = logging.getLogger("scap.notify")
+        notify_logger.addHandler(
+            IRCNotifySocketHandler(cfg["tcpircbot_host"], int(cfg["tcpircbot_port"]))
         )
 
     if handlers is not None:

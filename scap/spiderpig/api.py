@@ -60,8 +60,15 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from scap import cli, log, metrics, utils, gerrit, train, logstash_poller
-from scap.deploy_service import Catalog, InvalidDeployServiceConfig, load_catalog
+from scap import cli, kubernetes, log, metrics, utils, gerrit, train, logstash_poller
+from scap.deploy_service import (
+    Catalog,
+    InvalidDeployServiceConfig,
+    load_catalog,
+    load_primary_datacenter,
+    plan,
+    release_choices,
+)
 
 import scap.spiderpig
 from scap.spiderpig.events import Broadcaster
@@ -170,7 +177,7 @@ class SpiderpigOTP(cli.Application):
                 offset = 1
                 time_remaining += totp.interval
 
-            otp = totp.at(now, offset)
+            otp = totp.at(now, counter_offset=offset)
 
             if self.arguments.quiet:
                 print(otp)
@@ -772,6 +779,12 @@ def get_events_snapshot() -> dict:
         return snapshot
 
 
+def snapshot_lists_job_as_unfinished(job_id: int) -> bool:
+    """Returns True when the latest event snapshot lists the job as unfinished."""
+    snapshot = app.state.broadcaster.latest_snapshot()
+    return snapshot is not None and str(job_id) in snapshot["unfinished_job_digests"]
+
+
 ##########
 # ROUTES #
 ##########
@@ -819,6 +832,36 @@ def get_service_catalog() -> Catalog:
 async def get_services():
     catalog = get_service_catalog()
     return {"services": sorted(catalog.services), "errors": catalog.errors}
+
+
+# Keep in sync with ServiceReleases in web/src/api.ts.
+# This function is intentionally not marked "async" because it runs helmfile.
+@app.get("/api/services/releases")
+def get_service_releases(service: str):
+    catalog = get_service_catalog()
+    if service not in catalog.services:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": catalog.errors.get(
+                    service, f"'{service}' is not in the service catalog"
+                ),
+                "service": service,
+            },
+        )
+
+    config = get_scap_config()
+    k8s = kubernetes.K8sRunner(None, logging.getLogger("spiderpig.api"))
+    try:
+        steps = plan(
+            catalog.services[service],
+            load_primary_datacenter(config["conftool_state_file"]),
+            config["helmfile_deployments_dir"],
+            config["k8s_helmfile_diff_context_lines"],
+        )
+        return {"releases": release_choices(steps, k8s.releases)}
+    except (InvalidDeployServiceConfig, kubernetes.HelmfileError) as e:
+        raise HTTPException(status_code=500, detail={"message": str(e)})
 
 
 # Keep in sync with CreatedJob in web/src/api.ts.
@@ -1215,13 +1258,14 @@ async def get_log(
                         yield toRecord(payload)
 
                     continue
-                # EOF
+                # Reach here if there's no more input available at this time, but there might be more later.
 
-                with _get_db_session() as session:
-                    job = await get_job_by_id(job_id, session)
-                if job.finished_at:
-                    yield toRecord({"type": "EOF", "recno": recno})
-                    return
+                if not snapshot_lists_job_as_unfinished(job_id):
+                    with _get_db_session() as session:
+                        job = await get_job_by_id(job_id, session)
+                    if job.finished_at:
+                        yield toRecord({"type": "EOF", "recno": recno})
+                        return
 
                 await asyncio.sleep(polling_interval)
 
@@ -1636,7 +1680,6 @@ async def get_favicon():
 @app.get("/")
 @app.get("/admin")
 @app.get("/login")
-@app.get("/logout")
 @app.get("/jobs/{job_id}")
 @app.get("/notauthorized")
 @app.get("/mediawiki/backport")

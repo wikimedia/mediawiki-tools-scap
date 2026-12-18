@@ -135,9 +135,10 @@ export default defineComponent( {
 		}
 
 		// Notify when a new interaction arrives, even if this component instance
-		// is reused and does not remount.
+		// is reused and does not remount.  reminded_at changes with each reminder,
+		// so each reminder raises the notification again.
 		watch(
-			() => props.interaction.id,
+			[ () => props.interaction.id, () => props.interaction.reminded_at ],
 			() => {
 				detailsHtml.value = null;
 				detailsError.value = '';

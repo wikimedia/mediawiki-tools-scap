@@ -173,4 +173,14 @@ describe( 'SpInteraction', () => {
 		expect( notifyUserMock ).toHaveBeenCalledTimes( 2 );
 		expect( notifyUserMock ).toHaveBeenLastCalledWith( nextInteraction );
 	} );
+
+	it( 'notifies the user again after a reminder', async () => {
+		const wrapper = await mountInteraction( '/jobs/42' );
+		const reminded = { ...revertInteraction, reminded_at: 1700000300 };
+
+		await wrapper.setProps( { interaction: reminded } );
+
+		expect( notifyUserMock ).toHaveBeenCalledTimes( 2 );
+		expect( notifyUserMock ).toHaveBeenLastCalledWith( reminded );
+	} );
 } );

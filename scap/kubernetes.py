@@ -67,6 +67,10 @@ _DEFAULT_IMAGE_KIND = "image"
 # The scope assigned to a deployment target when none is specified.
 _DEFAULT_SCOPE = "train"
 
+# The window, in seconds, that a logstash check counts errors over when it does
+# not name one. The thresholds in use were computed for 20-second windows.
+LOGSTASH_CHECK_DEFAULT_WINDOW = 20
+
 
 @dataclass
 class _HelmfileReleaseValues:
@@ -315,8 +319,11 @@ def monitor_release(
             # rollout that k8s finished (T415839).
             return (False, None, False)
 
+        # The kubeconfig and the name together identify a Deployment. The name
+        # alone does not: the shellbox and shellbox-media namespaces each have
+        # a Deployment named "shellbox-main".
         for name, (available, _, _) in counts.items():
-            report_queue.put((name, available))
+            report_queue.put(((kubeconfig, name), available))
 
         return (
             all(complete for _, complete, _ in counts.values()),
@@ -384,8 +391,8 @@ def replica_progress(
 ):
     """Reports the progress of a deployment, as its pods become available.
 
-    Yields a queue. A monitor puts a (deployment name, available replicas) pair
-    on it, and the reporter shows the sum of the last value of each deployment.
+    Yields a queue. A monitor puts a (deployment, available replicas) pair on
+    it, and the reporter shows the sum of the last value of each deployment.
     Yields None when no replica is expected, because there is nothing to report.
     """
     if expected_replicas <= 0:
@@ -1238,15 +1245,18 @@ class SupervisionCheck:
 class LogstashCheck(SupervisionCheck):
     """An error-rate check evaluated against logstash.
 
-    `threshold` is the error count at or above which the check fails. By default
-    the check supervises the targets of its rule's scope at the current stage;
-    `scope` and `stage` override which deployments it supervises (see DeploymentsConfig
-    docstring).
+    `threshold` is the count of requests with errors at or above which the check fails.
+    `window` is the length in seconds of the intervals the check counts: it counts each
+    interval of the stage's wait (canary_wait_time or production_wait_time) and fails if
+    any one reaches the threshold. By default the check supervises the targets of its rule's scope at the current
+    stage; `scope` and `stage` override which deployments it supervises (see
+    DeploymentsConfig docstring).
     """
 
     threshold: int
     scope: Optional[str] = None
     stage: Optional[str] = None
+    window: int = LOGSTASH_CHECK_DEFAULT_WINDOW
 
 
 @dataclass
@@ -1329,9 +1339,11 @@ class DeploymentsConfig:
         latter measure reflects the traffic the commands generated.
 
     A "commands" check is a list of shell command strings to run (e.g. httpbb invocations).
-    A "logstash_check" takes a "threshold" (error count) and optional "scope" and "stage"
-    overrides. By default a check supervises the targets of its rule's scope that were deployed
-    at the current stage. The overrides let a check instead supervise a different scope and/or
+    A "logstash_check" takes a "threshold" (count of requests with errors), an optional "window"
+    (default 20), and optional "scope" and "stage" overrides. The check counts each "window"-second
+    interval of the stage's wait, and fails if any one reaches the threshold. A threshold only makes sense for the window it was computed for, so give
+    `scap analyze-logstash --window` the same window. By default a check supervises the
+    targets of its rule's scope that were deployed at the current stage. The overrides let a check instead supervise a different scope and/or
     stage - for example, a pretrain canary-stage check can supervise the train production fleet
     as a guardrail:
 
@@ -1572,6 +1584,7 @@ class DeploymentsConfig:
                             threshold=check.threshold,
                             scope=check.scope or rule.scope,
                             stage=check.stage or stage,
+                            window=check.window,
                         )
                         if resolved_check not in resolved:
                             resolved.append(resolved_check)
@@ -1782,10 +1795,17 @@ class DeploymentsConfig:
                 raise InvalidDeploymentsConfig(
                     f'logstash_check for scope "{scope}" is missing a threshold'
                 )
+            window = params.get("window", LOGSTASH_CHECK_DEFAULT_WINDOW)
+            if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+                raise InvalidDeploymentsConfig(
+                    f'logstash_check for scope "{scope}" has a window of {window!r}; '
+                    "it must be a positive number of seconds"
+                )
             return LogstashCheck(
                 threshold=params["threshold"],
                 scope=params.get("scope"),
                 stage=params.get("stage"),
+                window=window,
             )
 
         if check_type == "commands":

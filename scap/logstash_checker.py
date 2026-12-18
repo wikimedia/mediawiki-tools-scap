@@ -10,10 +10,15 @@ from scap import cli, kubernetes, logstash, logstash_checker, targets
 # needing to import scap.logstash too.
 CheckServiceError = logstash.CheckServiceError
 
+# Counts the distinct requests among the matching records. A record without a
+# reqId is not counted.
+ERROR_REQUESTS_AGG = {"cardinality": {"field": "reqId.keyword"}}
+
 
 @cli.command(
     "analyze-logstash",
-    help="Analyze mediawiki logstash history for a deployment stage and suggest an error count threshold",
+    help="Analyze mediawiki logstash history for a deployment stage and suggest a threshold "
+    "for the count of requests with errors",
 )
 class LogstashCheckerCommand(cli.Application):
     @cli.argument(
@@ -34,6 +39,14 @@ class LogstashCheckerCommand(cli.Application):
         "which are the ones a logstash_check of that scope supervises. Without it, "
         "the analysis covers the targets of every scope at this stage, and the "
         "bare-metal hosts too.",
+    )
+    @cli.argument(
+        "--window",
+        type=int,
+        default=kubernetes.LOGSTASH_CHECK_DEFAULT_WINDOW,
+        metavar="SECONDS",
+        help="Count errors in windows of this many seconds, as a logstash_check "
+        "with this window does (default: %(default)s)",
     )
     @cli.argument(
         "--wiki",
@@ -87,17 +100,37 @@ class LogstashCheckerCommand(cli.Application):
 
         logger.info(
             f"Analyzing logstash history for {targets_description}, "
-            f"wiki: {wiki or '(all)'}"
+            f"wiki: {wiki or '(all)'}, window: {self.arguments.window}s"
         )
         logstash_checker.LogstashChecker(
             self.config["logstash_url"],
-            self.config["canary_wait_time"],
+            self.arguments.window,
             dep_configs,
             baremetal_hosts,
             logger,
             self.config["logstash_credentials_file"],
             wiki,
         ).analyze(stage, self.arguments.toohigh)
+
+
+def error_records_query(filters: list) -> dict:
+    """
+    Returns a query for the MediaWiki error records that also match `filters`.
+    The logstash checks count these records.
+
+    type and level are keyword fields. channel is a text field, so its clause
+    names the .keyword subfield.
+    """
+    return {
+        "bool": {
+            "filter": filters
+            + [
+                {"term": {"type": "mediawiki"}},
+                {"terms": {"channel.keyword": ["exception", "error"]}},
+            ],
+            "must_not": [{"terms": {"level": ["DEBUG"]}}],
+        }
+    }
 
 
 class LogstashChecker:
@@ -122,24 +155,34 @@ class LogstashChecker:
         self.label = label
         self.logstash = logstash.Logstash(logstash_url, logger, credentials_file)
 
-    def check(self, threshold) -> bool:
+    def check(self, threshold, span=None) -> bool:
         """
-        Retrieve matching deployment errors for the last self.window_size seconds.
-        If the error count is below threshold, returns True. If at or above the
-        threshold, returns False after logging the top 5 errors.
-        """
-        q = self._build_query()
-        r = self.logstash.run_query(q)
+        Returns True if fewer than `threshold` requests logged an error in each
+        self.window_size-second interval of the last `span` seconds. Otherwise
+        logs the top 5 errors and returns False.
 
-        hits_total = r["hits"]["total"]
-        count = hits_total["value"]
-        hits_rel = hits_total["relation"]
-        assert hits_rel in ["eq", "gte"]
+        With a window of 20 and a span of 60, it counts the intervals that
+        start 60, 40 and 20 seconds ago. Without a span, it counts only the
+        last window.
+
+        One request can log many errors, so the check counts requests. A single
+        request once logged 103 errors in one 20-second window (T435419).
+        """
+        intervals = max(1, (span or 0) // self.window_size)
+        r = self.logstash.run_query(self._build_query(intervals))
+
+        assert r["hits"]["total"]["relation"] in ["eq", "gte"]
+        buckets = sorted(
+            r["aggregations"]["intervals"]["buckets"], key=lambda b: b["from"]
+        )
+        request_counts = [bucket["error_requests"]["value"] for bucket in buckets]
 
         targets = f" for {self.label}" if self.label else ""
-        prefix = f"Logstash checker counted {count} error(s){targets} in the last {self.window_size} seconds"
+        prefix = (
+            f"Requests with errors{targets}, per {self.window_size}s: {request_counts}"
+        )
 
-        if count >= threshold:
+        if max(request_counts) >= threshold:
             self.logger.error("%s. The threshold is %d.", prefix, threshold)
             self._summarize_errors(r)
             return False
@@ -160,6 +203,14 @@ class LogstashChecker:
         if not samples:
             self.logger.warning(
                 "No matching logstash records found for stage %s.", stage
+            )
+            return
+
+        if len(samples) < 2:
+            self.logger.warning(
+                "Only one window with errors was found for stage %s. "
+                "That is too few to suggest a threshold.",
+                stage,
             )
             return
 
@@ -214,6 +265,8 @@ class LogstashChecker:
     def _exclude_outliers(self, data, zscore):
         mean = statistics.mean(data)
         stdev = statistics.stdev(data)
+        if stdev == 0:
+            return data, []
         toohigh = mean + stdev * zscore
 
         res = []
@@ -287,27 +340,17 @@ class LogstashChecker:
         if not targets:
             filters = [{"match_none": {}}]
         else:
-            filters = [
-                {"bool": {"should": targets, "minimum_should_match": 1}},
-                {"term": {"type": "mediawiki"}},
-                {"terms": {"channel.keyword": ["exception", "error"]}},
-            ]
+            filters = [{"bool": {"should": targets, "minimum_should_match": 1}}]
             if self.wiki:
                 # Records without a wiki field do not match.
                 filters.append({"term": {"wiki.keyword": self.wiki}})
 
-        return {
-            "query": {
-                "bool": {
-                    "filter": filters,
-                    "must_not": [{"terms": {"level": ["DEBUG"]}}],
-                }
-            },
-        }
+        return {"query": error_records_query(filters)}
 
     def _fetch_history_counts(self, history_days) -> list:
         """
-        Fetch per-window error counts for the last history_days days.
+        Returns the count of requests with errors in each window of the last
+        history_days days. A window with no error is left out.
 
         Uses a composite aggregation with pagination to avoid Elasticsearch's
         max_buckets limit, which would be exceeded when scanning large time
@@ -347,11 +390,16 @@ class LogstashChecker:
                 composite["after"] = after_key
 
             q = dict(base_q)
-            q["aggs"] = {"counts": {"composite": composite}}
+            q["aggs"] = {
+                "counts": {
+                    "composite": composite,
+                    "aggs": {"error_requests": ERROR_REQUESTS_AGG},
+                }
+            }
 
             r = self.logstash.run_query(q)
             buckets = r["aggregations"]["counts"]["buckets"]
-            counts.extend(bucket["doc_count"] for bucket in buckets)
+            counts.extend(bucket["error_requests"]["value"] for bucket in buckets)
 
             after_key = r["aggregations"]["counts"].get("after_key")
             if after_key is None or len(buckets) < PAGE_SIZE:
@@ -359,23 +407,42 @@ class LogstashChecker:
 
         return counts
 
-    def _build_query(self) -> dict:
+    def _build_query(self, intervals=1) -> dict:
+        """
+        Returns a query for the last `intervals` windows, with a count of
+        requests with errors in each window.
+        """
         q = self._build_base_query()
 
         # Return up to 500 log records
         q["size"] = 500
 
-        # Only consider records from the last window_size seconds.
         q["query"]["bool"]["filter"].append(
             {
                 "range": {
                     "@timestamp": {
                         "lte": "now",
-                        "gte": f"now-{self.window_size}s",
+                        "gte": f"now-{intervals * self.window_size}s",
                     }
                 },
             },
         )
+
+        def moment(windows_ago):
+            return f"now-{windows_ago * self.window_size}s" if windows_ago else "now"
+
+        q["aggs"] = {
+            "intervals": {
+                "date_range": {
+                    "field": "@timestamp",
+                    "ranges": [
+                        {"from": moment(ago), "to": moment(ago - 1)}
+                        for ago in range(intervals, 0, -1)
+                    ],
+                },
+                "aggs": {"error_requests": ERROR_REQUESTS_AGG},
+            }
+        }
 
         return q
 

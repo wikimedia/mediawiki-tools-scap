@@ -17,7 +17,7 @@ from collections import defaultdict
 
 from prettytable import PrettyTable, SINGLE_BORDER
 from random import randint
-from scap import cli, git, log, main, utils
+from scap import cli, git, lock, log, main, utils
 from scap.gerrit import GerritSession, parse_gerrit_datetime
 from scap.runcmd import FailedCommand, gitcmd
 
@@ -554,8 +554,8 @@ class Backport(cli.Application):
         # Note that the default lock file returned by `self.get_mediawiki_staging_lock_file()` cannot be used
         # here or backport would deadlock itself when calling "sync-world" further down the flow.
         # Also, a backport revert calls backport recursively, deferring to the lock here instead of itself locking
-        # '/var/lock/scap.backport.lock'. Otherwise, deadlock again
-        with self.lock("/var/lock/scap.backport.lock", reason=self._build_sal()):
+        # lock.BACKPORT_LOCK_FILE. Otherwise, deadlock again
+        with self.lock(lock.BACKPORT_LOCK_FILE, reason=self._build_sal()):
             # Validate root changes for deployability first
             self.validate_root_changes()
 

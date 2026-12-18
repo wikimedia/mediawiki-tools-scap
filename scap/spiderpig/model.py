@@ -7,7 +7,7 @@ import re
 import time
 from contextlib import contextmanager
 
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -219,7 +219,8 @@ class Job(Base):
     command: Mapped[str]  # Expected to be a JSON-encoded list.
     queued_at: Mapped[float] = mapped_column(default=time.time)
     started_at: Mapped[Optional[float]]
-    finished_at: Mapped[Optional[float]]
+    # The event snapshot looks up the unfinished jobs each second.
+    finished_at: Mapped[Optional[float]] = mapped_column(index=True)
     exit_status: Mapped[Optional[int]]
     status: Mapped[Optional[str]]
     data: Mapped[Optional[str]]  # Optional auxiliary information in JSON format
@@ -503,6 +504,9 @@ class Interaction(Base):
     responded_by: Mapped[Optional[str]]
     response: Mapped[Optional[str]]
 
+    created_at: Mapped[Optional[float]] = mapped_column(default=time.time)
+    reminded_at: Mapped[Optional[float]]
+
     @hybrid_property
     def choices_parsed(self) -> dict:
         if self.type == "choices":
@@ -576,6 +580,23 @@ class Interaction(Base):
         session.delete(i)
         session.commit()
         return i
+
+    @classmethod
+    def awaiting_response(cls, session: Session) -> List[Tuple["Interaction", "Job"]]:
+        """Returns each interaction that is waiting for a response, with its job."""
+        return list(
+            session.execute(
+                select(Interaction, Job)
+                .join(Job, Job.id == Interaction.job_id)
+                .where(Interaction.response == null())
+                .order_by(Interaction.id)
+            )
+        )
+
+    def record_reminder(self, session: Session) -> None:
+        """Records that a reminder went out for this interaction."""
+        self.reminded_at = time.time()
+        session.commit()
 
     def respond(self, session: Session, responded_by: str, response: str):
         session.execute(text("BEGIN IMMEDIATE"))
@@ -759,12 +780,15 @@ class TrainPromotion(BasePydantic):
 
 
 SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class ServiceDeployment(BasePydantic):
     service: str
     message: str
     confirm_diffs: bool = False
+    # "namespace/release", or None for every release.
+    release: Optional[str] = None
 
     @field_validator("service")
     @classmethod
@@ -785,6 +809,16 @@ class ServiceDeployment(BasePydantic):
             raise ValueError("A log message stating the deployment reason is required.")
         return value
 
+    @field_validator("release")
+    @classmethod
+    def _validate_release(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not RELEASE_RE.match(value):
+            raise ValueError(
+                f"Invalid release '{value}'. Use the form namespace/release, "
+                "for example shellbox-media/main."
+            )
+        return value
+
     def add_job(self, **kwargs) -> int:
         return Job.add(
             JobType.DEPLOY_SERVICE,
@@ -799,6 +833,9 @@ class ServiceDeployment(BasePydantic):
 
         if self.confirm_diffs:
             cmd.append("--confirm-diffs")
+
+        if self.release:
+            cmd += ["--release", self.release]
 
         # Everything after `--` is positional, so a message that starts with a
         # hyphen does not look like a flag.
